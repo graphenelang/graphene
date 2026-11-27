@@ -238,7 +238,7 @@ impl<'a> Lexer<'a> {
                     number.push_str(graphemes[self.column - 1]);
                     self.column += 1;
                 }
-                if self.column < graphemes.len()
+                if self.column - 1 < graphemes.len()
                     && graphemes[self.column - 1]
                         .chars()
                         .next()
@@ -252,7 +252,7 @@ impl<'a> Lexer<'a> {
                         graphemes.concat(),
                         self.line,
                         self.column - 1,
-                        "expected at least one digit after in exponent".to_owned(),
+                        "expected at least one digit in exponent".to_owned(),
                     ));
                     return;
                 }
@@ -691,5 +691,18 @@ const z = 1e10
         let result = lexer.tokenize();
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), &expected_output);
+    }
+
+    #[test]
+    fn test_lexer_exponent_at_end_of_line() {
+        let source = "1e5\n2e+5\n3E-5";
+        let expected_output = vec![
+            Token::new(TokenType::Float, "1e5".to_owned(), 1, 1),
+            Token::new(TokenType::Float, "2e+5".to_owned(), 2, 1),
+            Token::new(TokenType::Float, "3E-5".to_owned(), 3, 1),
+            Token::new(TokenType::EOF, "".to_owned(), 3, 5),
+        ];
+        let mut lexer = Lexer::new(source);
+        assert_eq!(lexer.tokenize(), Ok(&expected_output));
     }
 }

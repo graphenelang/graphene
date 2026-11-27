@@ -28,8 +28,8 @@ Fixed in ~47ea1af~:
 ** TODO 5a. ~==~ (and every other operator containing ~=~) no longer parses  :regression:
 A side effect of item 5. ~=~ is its own token type (~Equal~), so ~a == b~ comes out as ~Equal Equal~. ~assignment()~ takes the first ~=~ and fails on the second. The same goes for ~<=~, ~>=~, ~!=~ and ~+=~. Fixing it means deciding how ~operators()~ builds multi-grapheme operators from touching tokens, which overlaps with item 9.
 
-** TODO 6. An exponent at the end of a line is rejected
-[[file:src/lexer.rs::241][src/lexer.rs:241]]. The check is ~self.column < graphemes.len()~ where it should be ~self.column - 1 < graphemes.len()~. ~x = 1e5~ fails, but ~1e10~ works because there's a second digit.
+** DONE 6. An exponent at the end of a line was rejected
+The bounds check was ~self.column < graphemes.len()~ where it should have been ~self.column - 1 < graphemes.len()~, so ~x = 1e5~ failed but ~1e10~ worked. Fixed, with a regression test (~test_lexer_exponent_at_end_of_line~).
 
 ** DONE 7. The generic-argument loop used ~&&~ where it needed ~||~
 ~tok != Operator && value != ">"~ stopped at any operator, so ~Foo<*T>~ and ~Foo<[Int; 3]>~ ended immediately and the operator got consumed as if it were the ~>~. Fixed by replacing the loop with ~self.list(">", Self::type_declaration)~.
