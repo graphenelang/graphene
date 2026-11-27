@@ -298,12 +298,13 @@ impl<'a> Parser<'a> {
     }
 
     fn declaration(&mut self) -> Result<Declaration<'a>, ()> {
-        let current_token = self.current_token();
         let mut decorators = Vec::new();
-        while current_token.token_type == TokenType::At {
+        while self.check(TokenType::At) {
             self.next();
             decorators.push(self.decorator()?);
         }
+
+        let current_token = self.current_token();
         match current_token.token_type {
             TokenType::Const | TokenType::Dyn | TokenType::Mut => {
                 let storage = match current_token.token_type {
@@ -330,10 +331,7 @@ impl<'a> Parser<'a> {
             TokenType::Entity => {
                 self.next();
                 let entity = self.entity_or_component()?;
-                Ok(Declaration::Entity {
-                    decorators: Vec::new(),
-                    entity,
-                })
+                Ok(Declaration::Entity { decorators, entity })
             }
             TokenType::Fn => {
                 self.next();
