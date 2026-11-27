@@ -685,14 +685,11 @@ const z = 1e10
             Token::new(TokenType::Rbrace, "}".to_owned(), 13, 2),
             Token::new(TokenType::Lparen, "(".to_owned(), 14, 1),
             Token::new(TokenType::Rparen, ")".to_owned(), 14, 2),
-            Token::new(TokenType::EOF, "".to_owned(), 16, 1),
+            Token::new(TokenType::EOF, "".to_owned(), 15, 1),
         ];
         let mut lexer = Lexer::new(source);
         let result = lexer.tokenize();
         assert!(result.is_ok());
-        let tokens = result.unwrap();
-        for (i, token) in tokens.iter().enumerate() {
-            assert_eq!(token, &expected_output[i]);
-        }
+        assert_eq!(result.unwrap(), &expected_output);
     }
 }

@@ -4,8 +4,8 @@
 Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the ~list()~ helper / generics fix.
 
 * Bugs
-** TODO 1. The lexer test fails on ~main~
-~test_lexer_correct_input~ expects the EOF token on line 16 but gets line 15. Either the expected value is wrong or the lexer changed and the test wasn't updated.
+** DONE 1. The lexer test failed on ~main~
+~test_lexer_correct_input~ expected the EOF token on line 16 but got line 15. The source has 15 lines (it starts and ends with a newline), so line 15 is correct; the test's expected value was fixed.
 
 ** TODO 2. ~cargo clippy~ stops with a hard error
 "variables in the condition are not mutated in the loop body". This is item 3.
@@ -97,8 +97,9 @@ Parser half fixed by the ~peek~ / ~next~ refactor: ~current~ and ~errors~ are no
 - ~ParseError~ has no ~Debug~, and neither error type implements ~std::error::Error~.
 - ~LexError~ has private fields while ~ParseError~'s are public.
 
-** TODO 24. The lexer test can't catch missing tokens
-It loops over the actual tokens and indexes into the expected list, so if the lexer produces too few tokens the test still passes. Use ~assert_eq!(tokens, &expected)~. There are no parser tests at all.
+** TODO 24. Test coverage
+- +The lexer test can't catch missing tokens.+ Fixed: it now compares the whole token list with ~assert_eq!~ instead of looping over the actual tokens.
+- There are no parser tests at all.
 
 ** TODO 25. ~main.rs~ issues
 - Errors go to stdout with ~println!~.
