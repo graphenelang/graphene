@@ -188,17 +188,9 @@ pub enum Expression<'a> {
         lhs: Box<Expression<'a>>,
         rhs: Box<Expression<'a>>,
     },
-    Infix {
-        lhs: Box<Expression<'a>>,
-        operator: &'a Token,
-        rhs: Box<Expression<'a>>,
-        suffix: Option<&'a Token>,
-    },
-    Prefix {
-        operator: &'a Token,
-        rhs: Box<Expression<'a>>,
-        suffix: Option<&'a Token>,
-    },
+    /// An operator expression with precedence not yet applied. The secondary
+    /// parser resolves precedence and pairs enclosing operators.
+    Operators(Vec<OperatorItem<'a>>),
     Reference(Box<Expression<'a>>),
     Dereference(Box<Expression<'a>>),
     FunctionCall {
@@ -224,6 +216,40 @@ pub enum Expression<'a> {
         field: &'a Token,
     },
     Temp(Vec<&'a Token>),
+}
+
+#[derive(Debug, Clone)]
+pub enum OperatorItem<'a> {
+    Operand(Expression<'a>),
+    Operator(Operator<'a>),
+}
+
+/// The role of an operator, guessed by the primary parser from its position
+/// and the spacing around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorRole {
+    /// Before an operand. May also open a circumfix operator like `|x|`.
+    Prefix,
+    /// Between operands. May also open a postcircumfix operator like `a[i]`.
+    Infix,
+    /// Touches the operand before it but not the token after it, like the
+    /// second `|` in `|x|`. Closes an enclosing operator.
+    Closer,
+}
+
+/// One operator: a run of touching symbol tokens, e.g. `==` is two `=` tokens.
+/// A run may hold several declared operators (e.g. the closers `]|`); the
+/// secondary parser splits it.
+#[derive(Debug, Clone)]
+pub struct Operator<'a> {
+    pub tokens: &'a [Token],
+    pub role: OperatorRole,
+}
+
+impl Operator<'_> {
+    pub fn text(&self) -> String {
+        self.tokens.iter().map(|t| t.value.as_str()).collect()
+    }
 }
 
 #[derive(Debug, Clone)]

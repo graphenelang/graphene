@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the decorator fix (items 2 and 3).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the operator-chain change (items 6 and 10).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -25,53 +25,61 @@ Fixed in ~47ea1af~:
 - The parser builds ~@@~ and ~->~ from touching tokens with the new ~is_joined~ helper.
 - The lexer test now expects two ~-~ tokens where it expected ~--~.
 
-** TODO 5a. ~==~ (and every other operator containing ~=~) no longer parses  :regression:
-A side effect of item 5. ~=~ is its own token type (~Equal~), so ~a == b~ comes out as ~Equal Equal~. ~assignment()~ takes the first ~=~ and fails on the second. The same goes for ~<=~, ~>=~, ~!=~ and ~+=~. Fixing it means deciding how ~operators()~ builds multi-grapheme operators from touching tokens, which overlaps with item 9.
+** DONE 6. ~==~ (and every other operator containing ~=~) no longer parsed  :regression:
+A side effect of item 5: ~=~ is its own token type (~Equal~), so ~a == b~ came out as ~Equal Equal~ and ~assignment()~ failed on the second ~=~. The same went for ~<=~, ~>=~, ~!=~ and ~+=~. Fixed together with item 10: the parser now merges a run of touching ~Operator~ / ~Equal~ tokens into one operator, and only a lone ~=~ is assignment. As in Haskell, ~x=-1~ is the operator ~=-~, so assignment needs a space there.
 
-** DONE 6. An exponent at the end of a line was rejected
+** DONE 7. An exponent at the end of a line was rejected
 The bounds check was ~self.column < graphemes.len()~ where it should have been ~self.column - 1 < graphemes.len()~, so ~x = 1e5~ failed but ~1e10~ worked. Fixed, with a regression test (~test_lexer_exponent_at_end_of_line~).
 
-** DONE 7. The generic-argument loop used ~&&~ where it needed ~||~
+** DONE 8. The generic-argument loop used ~&&~ where it needed ~||~
 ~tok != Operator && value != ">"~ stopped at any operator, so ~Foo<*T>~ and ~Foo<[Int; 3]>~ ended immediately and the operator got consumed as if it were the ~>~. Fixed by replacing the loop with ~self.list(">", Self::type_declaration)~.
 
-** TODO 8. ~todo!("component")~ is reachable from user input
-[[file:src/parser.rs::352][src/parser.rs:352]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
+** TODO 9. ~todo!("component")~ is reachable from user input
+[[file:src/parser.rs::360][src/parser.rs:360]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
 
-** TODO 9. The infix/assignment rewind looks broken
-[[file:src/parser.rs::632][src/parser.rs:632-643]]. When it sees ~=~, it rewinds ~current~ to ~op_pos + 1~, which points at the right-hand side, not the ~=~, so ~assignment()~ never sees the ~=~. The intent of this branch and of the ~suffix~ logic in ~operators()~ / ~unary()~ is unclear and needs a second look, especially now that operators are single-grapheme (see 5a).
+** DONE 10. The infix/assignment rewind was broken
+When it saw ~=~, ~operators()~ rewound ~current~ to the right-hand side instead of the ~=~, so ~assignment()~ never saw it. The ~suffix~ logic (the closing half of enclosing operators like ~|x|~ and ~a[i]~) also guessed closers from the next token, which failed on ~a + b - -c~ and on ~|a|~ at the end of a statement.
+
+Fixed together with item 6: ~unary()~ / ~operators()~ were replaced by ~operator_chain()~, which produces a flat ~Expression::Operators~ chain with no precedence applied (that's the secondary parser's job). Each operator's role comes from position and spacing: where an operand is expected it's prefix; after an operand it's infix if it touches both neighbours or neither, a closer if it touches only the operand before it, and otherwise the start of the next expression.
+
+Notes for the secondary parser:
+- It pairs openers with closers using the declared operators; the primary parser only marks closers.
+- A merged run can hold several operators, e.g. ~|a[i]|~ ends in the closer run ~]|~, so runs must be split using the declared operators.
+- A closer with no matching opener (~a- b~) parses, and must be rejected there.
+
+** TODO 11. Operators can't be declared as functions if they're longer than one grapheme
+[[file:src/ast.rs::60][src/ast.rs:60]]. ~Declaration::Function.name~ is a single ~&Token~ and ~function()~ takes one token as the name, so ~fn == (…)~ can't be declared now that ~==~ is two tokens. The name needs to hold an operator run (e.g. the ~Operator~ type used by ~Expression::Operators~).
+
 * Smaller correctness issues
-** DONE 10. Wrong line numbers in some errors
+** DONE 12. Wrong line numbers in some errors
 Four error sites reported ~line - 1~; everywhere else reported ~line~. Fixed by the ~peek~ / ~next~ refactor: every parser error now goes through one ~error()~ helper.
 
-** TODO 11. Bad ~\u~ escapes become NUL silently
+** TODO 13. Bad ~\u~ escapes become NUL silently
 Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file:src/lexer.rs::444][src/lexer.rs:444]], [[file:src/lexer.rs::588][:588]], ~unwrap_or('\0')~).
 
-** TODO 12. Duplicate error for ~'~ at end of line
+** TODO 14. Duplicate error for ~'~ at end of line
 ~character()~ reports the error ([[file:src/lexer.rs::363][src/lexer.rs:363]]) but doesn't return, so you also get "unterminated character literal".
 
-** TODO 13. ~dyn~ missing inside function bodies
-~expression()~ ([[file:src/parser.rs::531][src/parser.rs:531]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
+** TODO 15. ~dyn~ missing inside function bodies
+~expression()~ ([[file:src/parser.rs::539][src/parser.rs:539]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
 
-** TODO 14. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
+** TODO 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
 ~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
 
-** TODO 15. Error cascades
+** TODO 17. Error cascades
 After an error the top-level loop skips one token and tries again, so one mistake turns into 3–4 "expected decorator or declaration" errors. Skipping ahead to the next declaration keyword or ~}~ would fix this.
 
-** TODO 16. Caret is misaligned on line 10 and up
-The ~column + 3~ padding ([[file:src/lexer.rs::55][src/lexer.rs:55]], [[file:src/parser.rs::47][src/parser.rs:47]]) assumes a one-digit line number. Tabs and wide characters will misalign it too.
-
-** TODO 17. No operator precedence
-~1 + 2 * 3~ parses as ~(1 + 2) * 3~. That might be on purpose if operators are user-defined, but it's worth deciding.
+** TODO 18. Caret is misaligned on line 10 and up
+The ~column + 3~ padding ([[file:src/lexer.rs::55][src/lexer.rs:55]], [[file:src/parser.rs::49][src/parser.rs:49]]) assumes a one-digit line number. Tabs and wide characters will misalign it too.
 
 * Bad practice / maintainability
-** DONE 18. Lifetimes tied to the parser
+** DONE 19. Lifetimes tied to the parser
 Methods returned ~Program<'_>~ / ~Expression<'_>~, which tied the AST to ~&self~ (the ~Parser~) instead of ~'a~ (the tokens). Fixed by the ~peek~ / ~next~ refactor: the cursor helpers return ~&'a Token~ and every grammar method returns ~...<'a>~.
 
-** TODO 19. Inconsistent AST fields
+** TODO 20. Inconsistent AST fields
 Some hold ~Token~, some ~&'a Token~. There are leftover placeholders like ~else_if: Vec<()>~, ~Expression::Temp~, and both ~Call~ and ~FunctionCall~. ~FunctionCall~ only takes a ~&Token~ name, so ~obj.method()~ and ~f()()~ can't be represented.
 
-** TODO 20. Lots of repeated code
+** TODO 21. Lots of repeated code
 - The escape-sequence handling is copied between ~character()~ and ~string()~, about 90 lines each.
 - The line-splitting and error ~Display~ code exist in both the lexer and the parser.
 
@@ -80,32 +88,34 @@ Fixed by the ~peek~ / ~next~ refactor:
 - The ~40 copies of ~ParseError::new(...)~ are now one ~error()~ helper.
 - The four hand-written comma-separated list loops are now one ~list()~ helper (item 4 fix).
 
-** DONE 21. Wasteful line storage in the parser
+** DONE 22. Wasteful line storage in the parser
 It kept ~Vec<Graphemes>~ and cloned and collected one every time it reported an error. Now ~Vec<&'a str>~ (~peek~ / ~next~ refactor).
 
-** TODO 22. Awkward cursor handling
+** TODO 23. Awkward cursor handling
 The ~self.column - 1~ indexing throughout the lexer is a big part of why there are so many off-by-one bugs there. A separate ~pos~ field, with ~column~ only used for reporting, would remove most of them.
 
 Parser half fixed by the ~peek~ / ~next~ refactor: ~current~ and ~errors~ are now fields, and tokens are read through ~peek()~, ~peek_next()~ and ~next()~, which return ~None~ at end of input and never move past EOF. This also fixed a panic: ~fn f(a: Int~ used to index past the end of the token list.
 
-** TODO 23. Type niggles
+** TODO 24. Type niggles
 - +~&'a Vec<Token>~ would be better as ~&'a [Token]~.+ (done in the ~peek~ / ~next~ refactor)
 - ~ParseError~ has no ~Debug~, and neither error type implements ~std::error::Error~.
 - ~LexError~ has private fields while ~ParseError~'s are public.
 
-** TODO 24. Test coverage
+** TODO 25. Test coverage
 - +The lexer test can't catch missing tokens.+ Fixed: it now compares the whole token list with ~assert_eq!~ instead of looping over the actual tokens.
-- There are no parser tests at all.
+- Parser tests now cover operator expressions (items 6 and 10), but nothing else: declarations, entities, types and error recovery are untested.
 
-** TODO 25. ~main.rs~ issues
+** TODO 26. ~main.rs~ issues
 - Errors go to stdout with ~println!~.
 - The process exits 0 even when there were errors.
 - ~if let Err … else if let Ok~ would be clearer as a ~match~.
 - A readline error panics.
 - It calls ~.unwrap()~ on ~add_history_entry~.
 
-** DONE 26. Repo hygiene
+** DONE 27. Repo hygiene
 ~.DS_Store~ was committed. It's now in ~.gitignore~ and untracked with ~git rm --cached~.
 
-** TODO 27. Clippy warnings
-There were 31, mostly needless ~return~ statements and ~if let Err(_)~ where ~.is_err()~ would do. The ~peek~ / ~next~ refactor cleared all but one: ~Program~ should have a ~Default~ impl.
+** TODO 28. Clippy warnings
+There were 31, mostly needless ~return~ statements and ~if let Err(_)~ where ~.is_err()~ would do. The ~peek~ / ~next~ refactor cleared all but two:
+- ~Program~ should have a ~Default~ impl.
+- With ~--all-targets~, the lexer test string ~"\a\05…"~ triggers "octal-looking escape in a literal".

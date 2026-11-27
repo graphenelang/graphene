@@ -15,10 +15,12 @@
 // You should have received a copy of the GNU General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::{
     ast::{
-        ComponentInitializer, Declaration, Decorator, EntityDeclaration, Expression, Pragma,
-        Program, StorageType, Type,
+        ComponentInitializer, Declaration, Decorator, EntityDeclaration, Expression, Operator,
+        OperatorItem, OperatorRole, Pragma, Program, StorageType, Type,
     },
     token::{Token, TokenType},
 };
@@ -69,6 +71,16 @@ fn is_symbol(token: &Token) -> bool {
             | TokenType::Lbrace
             | TokenType::Rbrace
     )
+}
+
+/// True if the single-grapheme token `b` starts right after `a` with nothing
+/// between them.
+fn touching(a: &Token, b: &Token) -> bool {
+    a.line == b.line && b.column == a.column + 1
+}
+
+fn is_space(grapheme: &str) -> bool {
+    grapheme.chars().all(char::is_whitespace)
 }
 
 pub struct Parser<'a> {
@@ -132,7 +144,8 @@ impl<'a> Parser<'a> {
     /// True if the current token is the symbol `value`, whatever its token type
     /// (e.g. `)` is `Rparen` but `]` and `>` are `Operator`).
     fn check_symbol(&self, value: &str) -> bool {
-        self.peek().is_some_and(|t| is_symbol(t) && t.value == value)
+        self.peek()
+            .is_some_and(|t| is_symbol(t) && t.value == value)
     }
 
     /// True if the current and next tokens are the single-grapheme symbols
@@ -143,12 +156,7 @@ impl<'a> Parser<'a> {
         let (Some(a), Some(b)) = (self.peek(), self.peek_next()) else {
             return false;
         };
-        is_symbol(a)
-            && is_symbol(b)
-            && a.value == first
-            && b.value == second
-            && a.line == b.line
-            && b.column == a.column + 1
+        is_symbol(a) && is_symbol(b) && a.value == first && b.value == second && touching(a, b)
     }
 
     // ---- error helpers ----
@@ -545,7 +553,7 @@ impl<'a> Parser<'a> {
     }
 
     fn assignment(&mut self) -> Result<Expression<'a>, ()> {
-        let left = self.operators()?;
+        let left = self.operator_chain()?;
 
         if !self.check(TokenType::Equal) {
             return Ok(left);
@@ -567,90 +575,130 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// True if the token after the current one can start an atom.
-    fn next_is_atom_start(&self) -> bool {
-        self.peek_next().is_some_and(|t| {
-            matches!(
-                t.token_type,
-                TokenType::Integer
-                    | TokenType::Float
-                    | TokenType::String
-                    | TokenType::Char
-                    | TokenType::True
-                    | TokenType::False
-                    | TokenType::Null
-                    | TokenType::Name
-                    | TokenType::Lparen
-            )
-        })
-    }
+    /// Parses an operator expression into a flat chain of operands and
+    /// operators, without applying precedence. Each operator's role comes from
+    /// its position and spacing:
+    ///
+    /// - Where an operand is expected, every operator is prefix.
+    /// - After an operand, an operator touching both neighbours or neither is
+    ///   infix, one touching only the operand before it is a closer, and one
+    ///   touching only the token after it starts the next expression.
+    fn operator_chain(&mut self) -> Result<Expression<'a>, ()> {
+        let mut items = Vec::new();
+        let mut expecting_operand = true;
 
-    fn unary(&mut self) -> Result<Expression<'a>, ()> {
-        let Some(op) = self.peek().filter(|t| t.token_type == TokenType::Operator) else {
-            return self.call();
-        };
-        self.next();
-        let rhs = Box::new(self.unary()?);
-
-        let suffix = if self.check(TokenType::Operator)
-            && self
-                .peek_next()
-                .is_some_and(|t| t.token_type == TokenType::Operator)
-        {
-            self.next()
-        } else {
-            None
-        };
-
-        Ok(if suffix.is_none() && op.value == "&" {
-            Expression::Reference(rhs)
-        } else if suffix.is_none() && op.value == "*" {
-            Expression::Dereference(rhs)
-        } else {
-            Expression::Prefix {
-                operator: op,
-                rhs,
-                suffix,
-            }
-        })
-    }
-
-    fn operators(&mut self) -> Result<Expression<'a>, ()> {
-        let mut left = self.unary()?;
-
-        while let Some(op_token) = self.peek().filter(|t| t.token_type == TokenType::Operator) {
-            let op_pos = self.current;
-            self.next();
-            let rhs = self.unary()?;
-
-            let suffix = if self.check(TokenType::Operator) && !self.next_is_atom_start() {
-                self.next()
-            } else {
-                None
-            };
-
-            if self.check(TokenType::Equal) {
-                match &mut left {
-                    Expression::Infix { suffix: s, .. } | Expression::Prefix { suffix: s, .. }
-                        if s.is_none() =>
-                    {
-                        *s = Some(op_token);
-                    }
-                    _ => {}
+        loop {
+            let run = self.operator_run();
+            if expecting_operand {
+                if run == 1 && self.is_reference_operator() {
+                    items.push(OperatorItem::Operand(self.reference()?));
+                    expecting_operand = false;
+                } else if run > 0 {
+                    let operator = self.next_operator(run, OperatorRole::Prefix);
+                    items.push(OperatorItem::Operator(operator));
+                } else {
+                    items.push(OperatorItem::Operand(self.call()?));
+                    expecting_operand = false;
                 }
-                self.current = op_pos + 1;
-                break;
+            } else {
+                if run == 0 {
+                    break;
+                }
+                let first = self.current_token();
+                let last = &self.tokens[self.current + run - 1];
+                let role = match (!self.space_before(first), !self.space_after(last)) {
+                    (true, false) => OperatorRole::Closer,
+                    (false, true) => break, // prefix of the next expression
+                    _ => OperatorRole::Infix,
+                };
+                items.push(OperatorItem::Operator(self.next_operator(run, role)));
+                expecting_operand = role == OperatorRole::Infix;
             }
-
-            left = Expression::Infix {
-                lhs: Box::new(left),
-                operator: op_token,
-                rhs: Box::new(rhs),
-                suffix,
-            };
         }
 
-        Ok(left)
+        if let [OperatorItem::Operand(_)] = items.as_slice() {
+            if let Some(OperatorItem::Operand(operand)) = items.pop() {
+                return Ok(operand);
+            }
+        }
+        Ok(Expression::Operators(items))
+    }
+
+    /// The number of tokens in the operator starting at the current token: a
+    /// run of touching `Operator` and `Equal` tokens. A lone `=` is assignment,
+    /// not an operator, so it gives 0.
+    fn operator_run(&self) -> usize {
+        let is_operator =
+            |t: &Token| matches!(t.token_type, TokenType::Operator | TokenType::Equal);
+        let mut len = 0;
+        while let Some(token) = self.tokens.get(self.current + len) {
+            if !is_operator(token)
+                || (len > 0 && !touching(&self.tokens[self.current + len - 1], token))
+            {
+                break;
+            }
+            len += 1;
+        }
+        if len == 1 && self.current_token().token_type == TokenType::Equal {
+            0
+        } else {
+            len
+        }
+    }
+
+    /// Consumes `len` tokens as one operator with the given role.
+    fn next_operator(&mut self, len: usize, role: OperatorRole) -> Operator<'a> {
+        let tokens = self.tokens;
+        let start = self.current;
+        for _ in 0..len {
+            self.next();
+        }
+        Operator {
+            tokens: &tokens[start..start + len],
+            role,
+        }
+    }
+
+    /// True if the current token is a lone `&` or `*`.
+    fn is_reference_operator(&self) -> bool {
+        self.operator_run() == 1 && matches!(self.current_token().value.as_str(), "&" | "*")
+    }
+
+    /// `&x` or `*x`, which bind to the operand right after them.
+    fn reference(&mut self) -> Result<Expression<'a>, ()> {
+        let Some(operator) = self.next() else {
+            unreachable!("reference() is only called on & or *");
+        };
+        let operand = if self.is_reference_operator() {
+            self.reference()?
+        } else {
+            self.call()?
+        };
+        Ok(if operator.value == "&" {
+            Expression::Reference(Box::new(operand))
+        } else {
+            Expression::Dereference(Box::new(operand))
+        })
+    }
+
+    /// True if the source grapheme just before `token` is whitespace or the
+    /// start of the line.
+    fn space_before(&self, token: &Token) -> bool {
+        token.column == 1
+            || self
+                .grapheme(token.line, token.column - 2)
+                .is_none_or(is_space)
+    }
+
+    /// True if the source grapheme just after the single-grapheme `token` is
+    /// whitespace or the end of the line.
+    fn space_after(&self, token: &Token) -> bool {
+        self.grapheme(token.line, token.column).is_none_or(is_space)
+    }
+
+    /// The grapheme at 0-based `index` on 1-based source line `line`.
+    fn grapheme(&self, line: usize, index: usize) -> Option<&'a str> {
+        self.lines.get(line - 1)?.graphemes(true).nth(index)
     }
 
     fn call(&mut self) -> Result<Expression<'a>, ()> {
@@ -708,5 +756,102 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    /// Parses `body` as the body of a function and renders each statement
+    /// compactly. Operator chains are wrapped in parentheses, with each
+    /// operator's role marked as `:p` (prefix), `:i` (infix) or `:c` (closer).
+    /// On failure, returns the error messages.
+    fn parse_body(body: &str) -> Result<Vec<String>, Vec<String>> {
+        let source = format!("fn f() {{\n{body}\n}}");
+        let mut lexer = Lexer::new(&source);
+        let tokens = lexer.tokenize().expect("source should lex");
+        match Parser::new(&source, tokens).parse() {
+            Ok(program) => match &program.declarations[..] {
+                [Declaration::Function { body, .. }] => Ok(body.iter().map(render).collect()),
+                other => panic!("expected one function, got {other:?}"),
+            },
+            Err(errors) => Err(errors.into_iter().map(|e| e.message).collect()),
+        }
+    }
+
+    fn render(expression: &Expression) -> String {
+        match expression {
+            Expression::Variable(token) | Expression::Literal(token) => token.value.clone(),
+            Expression::Operators(items) => {
+                let items: Vec<String> = items
+                    .iter()
+                    .map(|item| match item {
+                        OperatorItem::Operand(operand) => render(operand),
+                        OperatorItem::Operator(operator) => {
+                            let role = match operator.role {
+                                OperatorRole::Prefix => "p",
+                                OperatorRole::Infix => "i",
+                                OperatorRole::Closer => "c",
+                            };
+                            format!("{}:{role}", operator.text())
+                        }
+                    })
+                    .collect();
+                format!("({})", items.join(" "))
+            }
+            Expression::Assignment { lhs, rhs } => format!("{} = {}", render(lhs), render(rhs)),
+            Expression::Reference(operand) => format!("&{}", render(operand)),
+            Expression::Dereference(operand) => format!("*{}", render(operand)),
+            Expression::FieldAccess { base, field } => format!("{}.{}", render(base), field.value),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn ok(statements: &[&str]) -> Result<Vec<String>, Vec<String>> {
+        Ok(statements.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn touching_operators_merge() {
+        assert_eq!(parse_body("a == b"), ok(&["(a ==:i b)"]));
+        assert_eq!(parse_body("a <= b"), ok(&["(a <=:i b)"]));
+        assert_eq!(parse_body("a += b"), ok(&["(a +=:i b)"]));
+        assert_eq!(parse_body("x=-1"), ok(&["(x =-:i 1)"]));
+    }
+
+    #[test]
+    fn prefix_and_infix_roles() {
+        assert_eq!(parse_body("a + b - -c"), ok(&["(a +:i b -:i -:p c)"]));
+        assert_eq!(parse_body("-a - b"), ok(&["(-:p a -:i b)"]));
+    }
+
+    #[test]
+    fn enclosing_operator_roles() {
+        assert_eq!(
+            parse_body("x = |a|\ny = 2"),
+            ok(&["x = (|:p a |:c)", "y = 2"])
+        );
+        assert_eq!(parse_body("|a + b|"), ok(&["(|:p a +:i b |:c)"]));
+        assert_eq!(parse_body("a[i] + 1"), ok(&["(a [:i i ]:c +:i 1)"]));
+        assert_eq!(parse_body("⌊x⌋"), ok(&["(⌊:p x ⌋:c)"]));
+        // Pairing is left to the secondary parser, so a stray closer parses.
+        assert_eq!(parse_body("a- b"), ok(&["(a -:c)", "b"]));
+    }
+
+    #[test]
+    fn assignment_targets() {
+        assert_eq!(parse_body("*p = 1"), ok(&["*p = 1"]));
+        assert_eq!(parse_body("a.b = c"), ok(&["a.b = c"]));
+    }
+
+    #[test]
+    fn operator_errors() {
+        let errors = parse_body("a +").unwrap_err();
+        assert_eq!(errors[0], "expected expression");
+
+        let errors = parse_body("1 = 2").unwrap_err();
+        assert_eq!(errors[0], "invalid assignment target");
     }
 }
