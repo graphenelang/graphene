@@ -19,8 +19,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     ast::{
-        ComponentInitializer, Declaration, Decorator, EntityDeclaration, Expression, Operator,
-        OperatorItem, OperatorRole, Pragma, Program, StorageType, Type,
+        ComponentInitializer, Declaration, Decorator, EntityDeclaration, Expression, FunctionName,
+        Operator, OperatorItem, OperatorRole, Pragma, Program, StorageType, Type,
     },
     token::{Token, TokenType},
 };
@@ -490,13 +490,18 @@ impl<'a> Parser<'a> {
     }
 
     fn function(&mut self, decorators: Vec<Decorator<'a>>) -> Result<Declaration<'a>, ()> {
-        let name = self.peek_or_error("expected function name")?;
-        if !matches!(name.token_type, TokenType::Name | TokenType::Operator) {
+        let token = self.peek_or_error("expected function name")?;
+        let run = self.operator_run();
+        let name = if token.token_type == TokenType::Name {
+            self.next();
+            FunctionName::Name(token)
+        } else if run > 0 {
+            FunctionName::Operator(self.next_operator(run, OperatorRole::Prefix).tokens)
+        } else {
             self.error("expected function name");
             self.next();
             return Err(());
-        }
-        self.next();
+        };
 
         if !self.check(TokenType::Lparen) {
             self.error("expected (");
@@ -795,7 +800,7 @@ mod tests {
                                 OperatorRole::Infix => "i",
                                 OperatorRole::Closer => "c",
                             };
-                            format!("{}:{role}", operator.text())
+                            format!("{operator}:{role}")
                         }
                     })
                     .collect();
@@ -844,6 +849,35 @@ mod tests {
     fn assignment_targets() {
         assert_eq!(parse_body("*p = 1"), ok(&["*p = 1"]));
         assert_eq!(parse_body("a.b = c"), ok(&["a.b = c"]));
+    }
+
+    /// Parses `source` and renders the name of each top-level function.
+    fn function_names(source: &str) -> Result<Vec<String>, Vec<String>> {
+        let mut lexer = Lexer::new(source);
+        let tokens = lexer.tokenize().expect("source should lex");
+        match Parser::new(source, tokens).parse() {
+            Ok(program) => Ok(program
+                .declarations
+                .iter()
+                .map(|declaration| match declaration {
+                    Declaration::Function { name, .. } => name.to_string(),
+                    other => panic!("expected a function, got {other:?}"),
+                })
+                .collect()),
+            Err(errors) => Err(errors.into_iter().map(|e| e.message).collect()),
+        }
+    }
+
+    #[test]
+    fn function_names_can_be_operators() {
+        assert_eq!(function_names("fn f() { 1 }"), ok(&["f"]));
+        assert_eq!(function_names("fn + (a: Int) { a }"), ok(&["+"]));
+        assert_eq!(function_names("fn == (a: Int, b: Int) { a }"), ok(&["=="]));
+        assert_eq!(function_names("fn <=(a: Int, b: Int) { a }"), ok(&["<="]));
+        assert_eq!(function_names("fn [(a: Int, i: Int) { a }"), ok(&["["]));
+        // A lone `=` is assignment, not an operator.
+        let errors = function_names("fn = () { 1 }").unwrap_err();
+        assert_eq!(errors[0], "expected function name");
     }
 
     #[test]

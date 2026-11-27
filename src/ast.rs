@@ -15,6 +15,8 @@
 // You should have received a copy of the GNU General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use std::fmt;
+
 use crate::token::Token;
 
 #[derive(Debug, Clone)]
@@ -59,7 +61,7 @@ pub enum Declaration<'a> {
     },
     Function {
         decorators: Vec<Decorator<'a>>,
-        name: &'a Token,
+        name: FunctionName<'a>,
         generics: Vec<Generic<'a>>,
         parameters: Vec<(&'a Token, Type<'a>)>,
         return_type: Type<'a>,
@@ -78,6 +80,27 @@ pub enum Declaration<'a> {
         name: &'a Token,
         body: Vec<Expression<'a>>,
     },
+}
+
+/// The name of a function: an identifier, or an operator such as `==`, which
+/// may be several touching tokens.
+#[derive(Debug, Clone)]
+pub enum FunctionName<'a> {
+    Name(&'a Token),
+    Operator(&'a [Token]),
+}
+
+impl fmt::Display for FunctionName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            FunctionName::Name(token) => f.write_str(&token.value),
+            FunctionName::Operator(tokens) => write_tokens(f, tokens),
+        }
+    }
+}
+
+fn write_tokens(f: &mut fmt::Formatter, tokens: &[Token]) -> fmt::Result {
+    tokens.iter().try_for_each(|t| f.write_str(&t.value))
 }
 
 #[derive(Debug, Clone)]
@@ -246,9 +269,9 @@ pub struct Operator<'a> {
     pub role: OperatorRole,
 }
 
-impl Operator<'_> {
-    pub fn text(&self) -> String {
-        self.tokens.iter().map(|t| t.value.as_str()).collect()
+impl fmt::Display for Operator<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write_tokens(f, self.tokens)
     }
 }
 

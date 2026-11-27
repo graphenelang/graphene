@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the operator-chain change (items 6 and 10).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the operator-named function change (item 11).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -47,8 +47,10 @@ Notes for the secondary parser:
 - A merged run can hold several operators, e.g. ~|a[i]|~ ends in the closer run ~]|~, so runs must be split using the declared operators.
 - A closer with no matching opener (~a- b~) parses, and must be rejected there.
 
-** TODO 11. Operators can't be declared as functions if they're longer than one grapheme
-[[file:src/ast.rs::60][src/ast.rs:60]]. ~Declaration::Function.name~ is a single ~&Token~ and ~function()~ takes one token as the name, so ~fn == (…)~ can't be declared now that ~==~ is two tokens. The name needs to hold an operator run (e.g. the ~Operator~ type used by ~Expression::Operators~).
+** DONE 11. Operators couldn't be declared as functions if they were longer than one grapheme
+~Declaration::Function.name~ was a single ~&Token~ and ~function()~ took one token as the name, so ~fn == (…)~ couldn't be declared once ~==~ became two tokens. Fixed: the name is now a ~FunctionName~, either ~Name(&Token)~ or ~Operator(&[Token])~. ~function()~ reads the operator run with ~operator_run()~, the same helper expressions use, so a lone ~=~ is still rejected. ~FunctionName~ and ~Operator~ implement ~Display~ (replacing ~Operator::text()~), so the name can be printed without allocating.
+
+An enclosing operator is declared under its opener (~fn [~, ~fn |~), and a decorator declares its closer. The resolver also uses that decorator to tell absolute-value ~|~ apart from bit-or ~|~.
 
 * Smaller correctness issues
 ** DONE 12. Wrong line numbers in some errors
@@ -61,7 +63,7 @@ Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file
 ~character()~ reports the error ([[file:src/lexer.rs::363][src/lexer.rs:363]]) but doesn't return, so you also get "unterminated character literal".
 
 ** TODO 15. ~dyn~ missing inside function bodies
-~expression()~ ([[file:src/parser.rs::539][src/parser.rs:539]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
+~expression()~ ([[file:src/parser.rs::544][src/parser.rs:544]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
 
 ** TODO 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
 ~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
