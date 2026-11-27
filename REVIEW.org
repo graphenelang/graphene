@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the ~peek~ / ~next~ parser refactor.
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the ~list()~ helper / generics fix.
 
 * Bugs
 ** TODO 1. The lexer test fails on ~main~
@@ -11,10 +11,10 @@ Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the ~peek~ / 
 "variables in the condition are not mutated in the loop body". This is item 3.
 
 ** TODO 3. Any decorator breaks the declaration after it
-[[file:src/parser.rs::278][src/parser.rs:278]]. ~current_token~ is read once before ~while current_token.token_type == TokenType::At~, so the loop condition never changes. ~@inline fn f() { 1 }~ fails with "expected decorator name". The ~match~ after the loop also looks at the stale ~@~ token. On top of that, the ~TokenType::Entity~ branch ([[file:src/parser.rs::309][:309]]) throws away any decorators it collected.
+[[file:src/parser.rs::303][src/parser.rs:303]]. ~current_token~ is read once before ~while current_token.token_type == TokenType::At~, so the loop condition never changes. ~@inline fn f() { 1 }~ fails with "expected decorator name". The ~match~ after the loop also looks at the stale ~@~ token. On top of that, the ~TokenType::Entity~ branch ([[file:src/parser.rs::334][:334]]) throws away any decorators it collected.
 
-** TODO 4. Function parameters don't parse
-[[file:src/parser.rs::513][src/parser.rs:513]]. After each parameter there's an unconditional ~self.next()~. That skips the comma, but with one parameter it skips the ~)~. ~fn f(a: Int) { a }~ and ~fn f(a: Int, b: Int)~ both fail. It needs a proper comma-or-~)~ check like the other list parsers have.
+** DONE 4. Function parameters didn't parse
+After each parameter there was an unconditional skip. That skipped the comma, but with one parameter it skipped the ~)~, so ~fn f(a: Int) { a }~ and ~fn f(a: Int, b: Int)~ both failed. Fixed by the new ~list()~ helper, which parameters, tuple types, call arguments and component fields now all use.
 
 ** DONE 5. The lexer glued punctuation onto operators
 ~is_operator_char~ includes quotes, brackets, braces and commas, and ~operator()~ grabbed as many in a row as it could. So ~x="hi"~ lexed as the operator ~="~, ~-(1)~ lexed as ~-(~, ~]}~ became one token, ~///~ wasn't a comment, and ~Foo<Bar<T>>~ ended with a single ~>>~ token.
@@ -31,17 +31,17 @@ A side effect of item 5. ~=~ is its own token type (~Equal~), so ~a == b~ comes 
 ** TODO 6. An exponent at the end of a line is rejected
 [[file:src/lexer.rs::241][src/lexer.rs:241]]. The check is ~self.column < graphemes.len()~ where it should be ~self.column - 1 < graphemes.len()~. ~x = 1e5~ fails, but ~1e10~ works because there's a second digit.
 
-** TODO 7. The generic-argument loop uses ~&&~ where it needs ~||~
-[[file:src/parser.rs::434][src/parser.rs:434]], [[file:src/parser.rs::441][:441]]. ~tok != Operator && value != ">"~ stops at any operator, so ~Foo<*T>~ ends immediately and the ~*~ gets consumed as if it were the ~>~. The intended condition is ~!(Operator && ">")~. Found by reading the code; not run.
+** DONE 7. The generic-argument loop used ~&&~ where it needed ~||~
+~tok != Operator && value != ">"~ stopped at any operator, so ~Foo<*T>~ and ~Foo<[Int; 3]>~ ended immediately and the operator got consumed as if it were the ~>~. Fixed by replacing the loop with ~self.list(">", Self::type_declaration)~.
 
 ** TODO 8. ~todo!("component")~ is reachable from user input
-[[file:src/parser.rs::329][src/parser.rs:329]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
+[[file:src/parser.rs::354][src/parser.rs:354]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
 
 ** TODO 9. The infix/assignment rewind looks broken
-[[file:src/parser.rs::645][src/parser.rs:645-656]]. When it sees ~=~, it rewinds ~current~ to ~op_pos + 1~, which points at the right-hand side, not the ~=~, so ~assignment()~ never sees the ~=~. The intent of this branch and of the ~suffix~ logic in ~operators()~ / ~unary()~ is unclear and needs a second look, especially now that operators are single-grapheme (see 5a).
+[[file:src/parser.rs::634][src/parser.rs:634-645]]. When it sees ~=~, it rewinds ~current~ to ~op_pos + 1~, which points at the right-hand side, not the ~=~, so ~assignment()~ never sees the ~=~. The intent of this branch and of the ~suffix~ logic in ~operators()~ / ~unary()~ is unclear and needs a second look, especially now that operators are single-grapheme (see 5a).
 
 ** TODO 9a. Positional component values can't start with a name
-[[file:src/parser.rs::368][src/parser.rs:368]]. ~component_initializer()~ treats any ~Name~ token as the start of ~field: value~, so ~Pos(x, y)~ fails with "expected :". It needs to check for a following ~:~ (e.g. with ~peek_next()~) before deciding it's a field name. Found during the ~peek~ / ~next~ refactor; not fixed.
+[[file:src/parser.rs::390][src/parser.rs:390]]. ~component_initializer()~ treats any ~Name~ token as the start of ~field: value~, so ~Pos(x, y)~ fails with "expected :". It needs to check for a following ~:~ (e.g. with ~peek_next()~) before deciding it's a field name. Found during the ~peek~ / ~next~ refactor; not fixed.
 
 * Smaller correctness issues
 ** DONE 10. Wrong line numbers in some errors
@@ -54,7 +54,7 @@ Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file
 ~character()~ reports the error ([[file:src/lexer.rs::363][src/lexer.rs:363]]) but doesn't return, so you also get "unterminated character literal".
 
 ** TODO 13. ~dyn~ missing inside function bodies
-~expression()~ ([[file:src/parser.rs::544][src/parser.rs:544]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
+~expression()~ ([[file:src/parser.rs::533][src/parser.rs:533]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
 
 ** TODO 14. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
 ~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
@@ -82,6 +82,7 @@ Some hold ~Token~, some ~&'a Token~. There are leftover placeholders like ~else_
 Fixed by the ~peek~ / ~next~ refactor:
 - The pragma and decorator argument parsing are now one ~raw_arguments()~ helper.
 - The ~40 copies of ~ParseError::new(...)~ are now one ~error()~ helper.
+- The four hand-written comma-separated list loops are now one ~list()~ helper (item 4 fix).
 
 ** DONE 21. Wasteful line storage in the parser
 It kept ~Vec<Graphemes>~ and cloned and collected one every time it reported an error. Now ~Vec<&'a str>~ (~peek~ / ~next~ refactor).

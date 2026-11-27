@@ -53,6 +53,24 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+/// True if `token` is punctuation or an operator, as opposed to a name,
+/// keyword or literal. Symbol tokens are always one grapheme wide.
+fn is_symbol(token: &Token) -> bool {
+    matches!(
+        token.token_type,
+        TokenType::Operator
+            | TokenType::At
+            | TokenType::Equal
+            | TokenType::Colon
+            | TokenType::Comma
+            | TokenType::Dot
+            | TokenType::Lparen
+            | TokenType::Rparen
+            | TokenType::Lbrace
+            | TokenType::Rbrace
+    )
+}
+
 pub struct Parser<'a> {
     /// Always ends with an EOF token, which `current` never moves past.
     tokens: &'a [Token],
@@ -111,6 +129,12 @@ impl<'a> Parser<'a> {
             .is_some_and(|t| t.token_type == TokenType::Operator && t.value == value)
     }
 
+    /// True if the current token is the symbol `value`, whatever its token type
+    /// (e.g. `)` is `Rparen` but `]` and `>` are `Operator`).
+    fn check_symbol(&self, value: &str) -> bool {
+        self.peek().is_some_and(|t| is_symbol(t) && t.value == value)
+    }
+
     /// True if the current and next tokens are the single-grapheme symbols
     /// `first` and `second` with nothing between them, e.g. `->` or `@@`.
     /// Symbol tokens are always one grapheme wide, so touching means the second
@@ -118,17 +142,6 @@ impl<'a> Parser<'a> {
     fn is_joined(&self, first: &str, second: &str) -> bool {
         let (Some(a), Some(b)) = (self.peek(), self.peek_next()) else {
             return false;
-        };
-        let is_symbol = |t: &Token| {
-            matches!(
-                t.token_type,
-                TokenType::Operator
-                    | TokenType::At
-                    | TokenType::Equal
-                    | TokenType::Colon
-                    | TokenType::Comma
-                    | TokenType::Dot
-            )
         };
         is_symbol(a)
             && is_symbol(b)
@@ -178,18 +191,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// After a list element: consumes a `,`, or records `message` unless the
-    /// current token is `close`.
-    fn comma_or(&mut self, close: TokenType, message: &str) -> Result<(), ()> {
-        if self.check(TokenType::Comma) {
-            self.next();
-            Ok(())
-        } else if self.check(close) {
-            Ok(())
-        } else {
-            self.error(message);
-            Err(())
+    /// Parses `open item, item, ... close`, where `close` is a symbol such as
+    /// `")"`, `"]"` or `">"`. The caller must have checked that the current
+    /// token is the opening symbol. A trailing comma is allowed.
+    fn list<T>(
+        &mut self,
+        close: &str,
+        mut item: impl FnMut(&mut Self) -> Result<T, ()>,
+    ) -> Result<Vec<T>, ()> {
+        self.next(); // consume the opening symbol
+
+        let mut items = Vec::new();
+        while !self.check_symbol(close) {
+            self.peek_or_error(&format!("expected closing {close}"))?;
+            items.push(item(self)?);
+
+            if self.check(TokenType::Comma) {
+                self.next(); // consume the comma
+            } else if !self.check_symbol(close) {
+                self.error(format!("expected , or {close}"));
+                return Err(());
+            }
         }
+        self.next(); // consume the closing symbol
+        Ok(items)
     }
 
     // ---- grammar ----
@@ -360,23 +385,14 @@ impl<'a> Parser<'a> {
 
         let mut fields = Vec::new();
         if self.check(TokenType::Lparen) {
-            self.next(); // consume the opening parenthesis
-            while !self.check(TokenType::Rparen) {
-                let token = self.peek_or_error("expected closing parenthesis")?;
-
+            fields = self.list(")", |p| {
                 let mut field_name = None;
-                if token.token_type == TokenType::Name {
-                    field_name = Some(token);
-                    self.next(); // consume the field name
-                    self.consume(TokenType::Colon, "expected :")?;
+                if p.check(TokenType::Name) {
+                    field_name = p.next(); // consume the field name
+                    p.consume(TokenType::Colon, "expected :")?;
                 }
-
-                let value = self.expression()?;
-                fields.push((field_name, value));
-
-                self.comma_or(TokenType::Rparen, "expected , or )")?;
-            }
-            self.next(); // consume the closing parenthesis
+                Ok((field_name, p.expression()?))
+            })?;
         }
 
         Ok(ComponentInitializer { component, fields })
@@ -385,17 +401,7 @@ impl<'a> Parser<'a> {
     fn type_declaration(&mut self) -> Result<Type<'a>, ()> {
         let current_token = self.peek_or_error("expected type declaration")?;
         match current_token.token_type {
-            TokenType::Lparen => {
-                self.next();
-                let mut types = Vec::new();
-                while !self.check(TokenType::Rparen) {
-                    self.peek_or_error("expected closing parenthesis")?;
-                    types.push(self.type_declaration()?);
-                    self.comma_or(TokenType::Rparen, "expected , or )")?;
-                }
-                self.next(); // consume the closing parenthesis
-                Ok(Type::Tuple(types))
-            }
+            TokenType::Lparen => Ok(Type::Tuple(self.list(")", Self::type_declaration)?)),
             TokenType::Operator if current_token.value == "[" => {
                 self.next();
                 let type_decl = self.type_declaration()?;
@@ -428,26 +434,11 @@ impl<'a> Parser<'a> {
             }
             TokenType::Name => {
                 self.next();
-                let mut generics = Vec::new();
-                if self.check_op("<") {
-                    self.next(); // consume the <
-                    while self.current_token().token_type != TokenType::Operator
-                        && self.current_token().value != ">"
-                    {
-                        self.peek_or_error("expected closing >")?;
-                        generics.push(self.type_declaration()?);
-                        if self.check(TokenType::Comma) {
-                            self.next(); // consume the ,
-                        } else if self.current_token().token_type != TokenType::Operator
-                            && self.current_token().value != ">"
-                        {
-                            self.error("expected , or >");
-                            return Err(());
-                        }
-                    }
-                    self.next(); // consume the >
-                }
-
+                let generics = if self.check_op("<") {
+                    self.list(">", Self::type_declaration)?
+                } else {
+                    Vec::new()
+                };
                 Ok(Type::Entity(current_token, generics))
             }
             TokenType::Operator if current_token.value == "*" => {
@@ -501,18 +492,16 @@ impl<'a> Parser<'a> {
         }
         self.next();
 
-        self.consume(TokenType::Lparen, "expected (")?;
-
-        let mut parameters = Vec::new();
-        while !self.check(TokenType::Rparen) {
-            self.peek_or_error("expected closing parenthesis")?;
-            let param_name = self.consume(TokenType::Name, "expected parameter name")?;
-            self.consume(TokenType::Colon, "expected :")?;
-            let param_type = self.type_declaration()?;
-            parameters.push((param_name, param_type));
+        if !self.check(TokenType::Lparen) {
+            self.error("expected (");
             self.next();
+            return Err(());
         }
-        self.next(); // consume the closing parenthesis
+        let parameters = self.list(")", |p| {
+            let name = p.consume(TokenType::Name, "expected parameter name")?;
+            p.consume(TokenType::Colon, "expected :")?;
+            Ok((name, p.type_declaration()?))
+        })?;
 
         let return_type = if self.is_joined("-", ">") {
             self.next();
@@ -671,14 +660,7 @@ impl<'a> Parser<'a> {
 
         loop {
             if self.check(TokenType::Lparen) {
-                self.next(); // consume the opening parenthesis
-                let mut arguments = Vec::new();
-                while !self.check(TokenType::Rparen) {
-                    self.peek_or_error("expected closing parenthesis")?;
-                    arguments.push(self.expression()?);
-                    self.comma_or(TokenType::Rparen, "expected , or )")?;
-                }
-                self.next(); // consume the closing parenthesis
+                let arguments = self.list(")", Self::expression)?;
 
                 let Expression::Variable(name) = expr else {
                     self.error("expected function name");
