@@ -56,7 +56,7 @@ pub enum Declaration<'a> {
         decorators: Vec<Decorator<'a>>,
         name: &'a Token,
         generics: Vec<Generic<'a>>,
-        parameters: Vec<(Token, Type<'a>)>,
+        parameters: Vec<(&'a Token, Type<'a>)>,
         body: Vec<Expression<'a>>,
     },
     Function {
@@ -105,7 +105,7 @@ fn write_tokens(f: &mut fmt::Formatter, tokens: &[Token]) -> fmt::Result {
 
 #[derive(Debug, Clone)]
 pub struct Generic<'a> {
-    pub name: Token,
+    pub name: &'a Token,
     pub constraints: Vec<Type<'a>>,
 }
 
@@ -125,12 +125,12 @@ pub enum EntityDeclaration<'a> {
         component_initializers: Vec<ComponentInitializer<'a>>,
     },
     Component {
-        name: Token,
+        name: &'a Token,
         // TODO: generics
         field_declarations: Vec<FieldDeclaration<'a>>,
     },
     Enum {
-        name: Token,
+        name: &'a Token,
         variants: Vec<VariantDeclaration<'a>>,
     },
 }
@@ -144,15 +144,15 @@ pub struct ComponentInitializer<'a> {
 #[derive(Debug, Clone)]
 pub struct FieldDeclaration<'a> {
     pub is_noinit: bool,
-    pub name: Token,
+    pub name: &'a Token,
     pub field_type: Type<'a>,
 }
 
 #[derive(Debug, Clone)]
 pub enum VariantDeclaration<'a> {
-    Basic(Token),
-    Tuple(Token, Vec<Type<'a>>),
-    Struct(Token, Vec<(Token, Type<'a>)>),
+    Basic(&'a Token),
+    Tuple(&'a Token, Vec<Type<'a>>),
+    Struct(&'a Token, Vec<(&'a Token, Type<'a>)>),
 }
 
 #[derive(Debug, Clone)]
@@ -186,7 +186,7 @@ pub enum Expression<'a> {
     Add(Box<Expression<'a>>, ComponentInitializer<'a>),
     Remove(Box<Expression<'a>>, ComponentInitializer<'a>),
     For {
-        variable: Token,
+        variable: &'a Token,
         iterable: Box<Expression<'a>>,
         body: Vec<Expression<'a>>,
     },
@@ -204,7 +204,7 @@ pub enum Expression<'a> {
     If {
         condition: Box<Expression<'a>>,
         body: Vec<Expression<'a>>,
-        else_if: Vec<()>,
+        else_ifs: Vec<ElseIf<'a>>,
         else_body: Option<Vec<Expression<'a>>>,
     },
     Assignment {
@@ -216,15 +216,12 @@ pub enum Expression<'a> {
     Operators(Vec<OperatorItem<'a>>),
     Reference(Box<Expression<'a>>),
     Dereference(Box<Expression<'a>>),
-    FunctionCall {
-        name: &'a Token,
+    /// A call of any expression: `f(x)`, `obj.method(x)`, `f()()`.
+    Call {
+        callee: Box<Expression<'a>>,
         arguments: Vec<Expression<'a>>,
     },
     MacroCall {
-        name: &'a Token,
-        arguments: Vec<&'a Token>,
-    },
-    Call {
         name: &'a Token,
         arguments: Vec<&'a Token>,
     },
@@ -238,7 +235,13 @@ pub enum Expression<'a> {
         base: Box<Expression<'a>>,
         field: &'a Token,
     },
-    Temp(Vec<&'a Token>),
+}
+
+/// An `elseif` branch of an `if`.
+#[derive(Debug, Clone)]
+pub struct ElseIf<'a> {
+    pub condition: Expression<'a>,
+    pub body: Vec<Expression<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -284,17 +287,17 @@ pub struct MatchArm<'a> {
 #[derive(Debug, Clone)]
 pub enum Pattern<'a> {
     Wildcard,
-    Literal(Token),
+    Literal(&'a Token),
     Binding {
-        name: Token,
+        name: &'a Token,
         pattern: Box<Pattern<'a>>,
     },
     Enum {
-        name: Token,
+        name: &'a Token,
         arguments: Vec<Pattern<'a>>,
     },
     Tuple(Vec<Pattern<'a>>),
-    Entity(Token, Vec<(Token, Pattern<'a>)>),
+    Entity(&'a Token, Vec<(&'a Token, Pattern<'a>)>),
     Array(Vec<Pattern<'a>>),
     Map(Vec<(Pattern<'a>, Pattern<'a>)>),
     Set(Vec<Pattern<'a>>),

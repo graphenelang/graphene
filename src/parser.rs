@@ -683,12 +683,10 @@ impl<'a> Parser<'a> {
         loop {
             if self.check(TokenType::Lparen) {
                 let arguments = self.list(")", Self::expression)?;
-
-                let Expression::Variable(name) = expr else {
-                    self.error("expected function name");
-                    return Err(());
+                expr = Expression::Call {
+                    callee: Box::new(expr),
+                    arguments,
                 };
-                expr = Expression::FunctionCall { name, arguments };
             } else if self.check(TokenType::Dot) {
                 self.next(); // consume the dot
                 let field = self.consume(TokenType::Name, "expected field name")?;
@@ -781,6 +779,10 @@ mod tests {
             Expression::Reference(operand) => format!("&{}", render(operand)),
             Expression::Dereference(operand) => format!("*{}", render(operand)),
             Expression::FieldAccess { base, field } => format!("{}.{}", render(base), field.value),
+            Expression::Call { callee, arguments } => {
+                let arguments: Vec<String> = arguments.iter().map(render).collect();
+                format!("{}({})", render(callee), arguments.join(", "))
+            }
             other => format!("{other:?}"),
         }
     }
@@ -814,6 +816,14 @@ mod tests {
         assert_eq!(parse_body("⌊x⌋"), ok(&["(⌊:p x ⌋:c)"]));
         // Pairing is left to the secondary parser, so a stray closer parses.
         assert_eq!(parse_body("a- b"), ok(&["(a -:c)", "b"]));
+    }
+
+    #[test]
+    fn calls() {
+        assert_eq!(parse_body("f(a, b)"), ok(&["f(a, b)"]));
+        assert_eq!(parse_body("obj.method(a)"), ok(&["obj.method(a)"]));
+        assert_eq!(parse_body("f()()"), ok(&["f()()"]));
+        assert_eq!(parse_body("f(a).b(c)"), ok(&["f(a).b(c)"]));
     }
 
     #[test]

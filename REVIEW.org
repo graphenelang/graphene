@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the escape error change (items 13 and 14).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the AST cleanup (item 20).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -35,7 +35,7 @@ The bounds check was ~self.column < graphemes.len()~ where it should have been ~
 ~tok != Operator && value != ">"~ stopped at any operator, so ~Foo<*T>~ and ~Foo<[Int; 3]>~ ended immediately and the operator got consumed as if it were the ~>~. Fixed by replacing the loop with ~self.list(">", Self::type_declaration)~.
 
 ** TODO 9. ~todo!("component")~ is reachable from user input
-[[file:src/parser.rs::360][src/parser.rs:360]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
+[[file:src/parser.rs::331][src/parser.rs:331]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
 
 ** DONE 10. The infix/assignment rewind was broken
 When it saw ~=~, ~operators()~ rewound ~current~ to the right-hand side instead of the ~=~, so ~assignment()~ never saw it. The ~suffix~ logic (the closing half of enclosing operators like ~|x|~ and ~a[i]~) also guessed closers from the next token, which failed on ~a + b - -c~ and on ~|a|~ at the end of a statement.
@@ -65,7 +65,7 @@ Surrogates or values above ~0x10FFFF~ turned into ~\0~ instead of an error (~unw
 Every bad escape had the same problem. After ~escape()~ failed, ~character()~ / ~string()~ returned straight away, and the main loop read the closing quote as the start of a new literal: ~'\q'~ gave three errors and ~"a\qb"~ two. Both now keep scanning to the closing quote, and only stop early when the escape failed at the end of the line. Each case now gives one error, with regression tests.
 
 ** TODO 15. ~dyn~ missing inside function bodies
-~expression()~ ([[file:src/parser.rs::544][src/parser.rs:544]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
+~expression()~ ([[file:src/parser.rs::515][src/parser.rs:515]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
 
 ** TODO 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
 ~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
@@ -80,8 +80,14 @@ The ~column + 3~ padding ([[file:src/diagnostic.rs::47][src/diagnostic.rs:47]]) 
 ** DONE 19. Lifetimes tied to the parser
 Methods returned ~Program<'_>~ / ~Expression<'_>~, which tied the AST to ~&self~ (the ~Parser~) instead of ~'a~ (the tokens). Fixed by the ~peek~ / ~next~ refactor: the cursor helpers return ~&'a Token~ and every grammar method returns ~...<'a>~.
 
-** TODO 20. Inconsistent AST fields
-Some hold ~Token~, some ~&'a Token~. There are leftover placeholders like ~else_if: Vec<()>~, ~Expression::Temp~, and both ~Call~ and ~FunctionCall~. ~FunctionCall~ only takes a ~&Token~ name, so ~obj.method()~ and ~f()()~ can't be represented.
+** DONE 20. Inconsistent AST fields
+Some fields held ~Token~ and some ~&'a Token~. There were leftover placeholders like ~else_if: Vec<()>~ and ~Expression::Temp~, and there was both a ~Call~ and a ~FunctionCall~. ~FunctionCall~ only took a ~&Token~ name, so ~obj.method()~ and ~f()()~ couldn't be represented.
+
+Fixed:
+- Every token field is now ~&'a Token~ (generics, components, enums and their variants, fields, ~for~ variables, system parameters, patterns).
+- ~else_if~ is now ~else_ifs: Vec<ElseIf>~, where an ~ElseIf~ holds a condition and a body.
+- ~Temp~ and the unused raw-token ~Call~ are gone.
+- ~FunctionCall~ became ~Call { callee: Box<Expression>, arguments }~, so ~call()~ accepts any callee. ~f(1, 2)(3)~ and ~a.b(1)~ used to fail with "expected function name" and now parse. ~MacroCall~ stays as is, since its arguments are raw tokens.
 
 ** DONE 21. Lots of repeated code
 - The escape-sequence handling was copied between ~character()~ and ~string()~. It's now one ~escape()~ method that returns the character, or ~None~ after reporting an error.
