@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the repeated-code change (item 21).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the escape error change (items 13 and 14).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -56,11 +56,13 @@ An enclosing operator is declared under its opener (~fn [~, ~fn |~), and a decor
 ** DONE 12. Wrong line numbers in some errors
 Four error sites reported ~line - 1~; everywhere else reported ~line~. Fixed by the ~peek~ / ~next~ refactor: every parser error now goes through one ~error()~ helper.
 
-** TODO 13. Bad ~\u~ escapes become NUL silently
-Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file:src/lexer.rs::321][src/lexer.rs:321]], ~unwrap_or('\0')~).
+** DONE 13. Bad ~\u~ escapes became NUL silently
+Surrogates or values above ~0x10FFFF~ turned into ~\0~ instead of an error (~unwrap_or('\0')~). ~escape()~ now reports "~\uD800~ is not a valid Unicode character" at the backslash. The same error covers a hex digit carrying a combining mark, which made ~from_str_radix~ fail and also fell back to ~\0~.
 
-** TODO 14. Duplicate error for ~'~ at end of line
-~character()~ reports the error ([[file:src/lexer.rs::337][src/lexer.rs:337]]) but doesn't return, so you also get "unterminated character literal".
+** DONE 14. Duplicate errors for ~'~ at end of line and for bad escapes
+~character()~ reported "expected character after '" but didn't return, so you also got "unterminated character literal". It now returns.
+
+Every bad escape had the same problem. After ~escape()~ failed, ~character()~ / ~string()~ returned straight away, and the main loop read the closing quote as the start of a new literal: ~'\q'~ gave three errors and ~"a\qb"~ two. Both now keep scanning to the closing quote, and only stop early when the escape failed at the end of the line. Each case now gives one error, with regression tests.
 
 ** TODO 15. ~dyn~ missing inside function bodies
 ~expression()~ ([[file:src/parser.rs::544][src/parser.rs:544]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.

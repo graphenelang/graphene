@@ -317,8 +317,19 @@ impl<'a> Lexer<'a> {
                     self.error(self.last_column(), "expected 4 or 6 hex digits after \\u");
                     return None;
                 }
-                let codepoint = u32::from_str_radix(&digits, 16).unwrap_or(0);
-                char::from_u32(codepoint).unwrap_or('\0')
+                // Fails for surrogates and values above 0x10FFFF. Parsing
+                // can also fail if a digit carries a combining mark.
+                let c = u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32);
+                let Some(c) = c else {
+                    self.error(
+                        escape_column,
+                        format!("\\{escape}{digits} is not a valid Unicode character"),
+                    );
+                    return None;
+                };
+                c
             }
             _ => {
                 self.error(
@@ -335,13 +346,20 @@ impl<'a> Lexer<'a> {
     fn character(&mut self, column: usize) {
         if self.peek().is_none() {
             self.error(self.last_column(), "expected character after '");
+            return;
         }
         let mut char_value = String::with_capacity(1);
         let mut char_len = 0;
         while let Some(grapheme) = self.peek() {
             if grapheme == "\\" {
-                let Some(c) = self.escape() else { return };
-                char_value.push(c);
+                match self.escape() {
+                    Some(c) => char_value.push(c),
+                    // Already reported; at the end of the line there is no
+                    // closing ' to find.
+                    None if self.peek().is_none() => return,
+                    // Already reported; keep going to the closing '.
+                    None => {}
+                }
                 char_len += 1;
             } else if grapheme == "'" {
                 break;
@@ -374,8 +392,11 @@ impl<'a> Lexer<'a> {
         let mut string_value = String::with_capacity(16);
         while let Some(grapheme) = self.peek() {
             if grapheme == "\\" {
-                let Some(c) = self.escape() else { return };
-                string_value.push(c);
+                match self.escape() {
+                    Some(c) => string_value.push(c),
+                    None if self.peek().is_none() => return,
+                    None => {}
+                }
             } else if grapheme == "\"" {
                 break;
             } else {
@@ -448,6 +469,44 @@ const z = 1e10
         let result = lexer.tokenize();
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), &expected_output);
+    }
+
+    /// Lexes `source`, which must fail, and returns `(column, message)` for
+    /// each error.
+    fn errors(source: &str) -> Vec<(usize, String)> {
+        let mut lexer = Lexer::new(source);
+        let errors = lexer.tokenize().expect_err("source should not lex");
+        errors
+            .iter()
+            .map(|e| (e.column, e.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn test_lexer_invalid_unicode_escape() {
+        let message = |s: &str| format!("{s} is not a valid Unicode character");
+        // A surrogate, and a value above 0x10FFFF.
+        assert_eq!(errors(r#""\uD800""#), vec![(2, message(r"\uD800"))]);
+        assert_eq!(errors(r"'\U110000'")[0], (2, message(r"\U110000")));
+    }
+
+    #[test]
+    fn test_lexer_bad_escape_reported_once() {
+        let invalid = |column| vec![(column, r"invalid escape sequence: \q".to_owned())];
+        assert_eq!(errors(r"c = '\q'"), invalid(6));
+        assert_eq!(errors(r#"s = "a\qb""#), invalid(7));
+        assert_eq!(
+            errors(r#"s = "a\"#),
+            vec![(7, r"expected character after '\'".to_owned())]
+        );
+    }
+
+    #[test]
+    fn test_lexer_quote_at_end_of_line() {
+        assert_eq!(
+            errors("c = '"),
+            vec![(5, "expected character after '".to_owned())]
+        );
     }
 
     #[test]
