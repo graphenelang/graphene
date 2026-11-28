@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the operator-named function change (item 11).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the lexer cursor change (item 23).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -57,10 +57,10 @@ An enclosing operator is declared under its opener (~fn [~, ~fn |~), and a decor
 Four error sites reported ~line - 1~; everywhere else reported ~line~. Fixed by the ~peek~ / ~next~ refactor: every parser error now goes through one ~error()~ helper.
 
 ** TODO 13. Bad ~\u~ escapes become NUL silently
-Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file:src/lexer.rs::444][src/lexer.rs:444]], [[file:src/lexer.rs::588][:588]], ~unwrap_or('\0')~).
+Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file:src/lexer.rs::361][src/lexer.rs:361]], [[file:src/lexer.rs::434][:434]], ~unwrap_or('\0')~).
 
 ** TODO 14. Duplicate error for ~'~ at end of line
-~character()~ reports the error ([[file:src/lexer.rs::363][src/lexer.rs:363]]) but doesn't return, so you also get "unterminated character literal".
+~character()~ reports the error ([[file:src/lexer.rs::324][src/lexer.rs:324]]) but doesn't return, so you also get "unterminated character literal".
 
 ** TODO 15. ~dyn~ missing inside function bodies
 ~expression()~ ([[file:src/parser.rs::544][src/parser.rs:544]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
@@ -72,7 +72,7 @@ Surrogates or values above ~0x10FFFF~ turn into ~\0~ instead of an error ([[file
 After an error the top-level loop skips one token and tries again, so one mistake turns into 3–4 "expected decorator or declaration" errors. Skipping ahead to the next declaration keyword or ~}~ would fix this.
 
 ** TODO 18. Caret is misaligned on line 10 and up
-The ~column + 3~ padding ([[file:src/lexer.rs::55][src/lexer.rs:55]], [[file:src/parser.rs::49][src/parser.rs:49]]) assumes a one-digit line number. Tabs and wide characters will misalign it too.
+The ~column + 3~ padding ([[file:src/lexer.rs::60][src/lexer.rs:60]], [[file:src/parser.rs::49][src/parser.rs:49]]) assumes a one-digit line number. Tabs and wide characters will misalign it too.
 
 * Bad practice / maintainability
 ** DONE 19. Lifetimes tied to the parser
@@ -93,10 +93,12 @@ Fixed by the ~peek~ / ~next~ refactor:
 ** DONE 22. Wasteful line storage in the parser
 It kept ~Vec<Graphemes>~ and cloned and collected one every time it reported an error. Now ~Vec<&'a str>~ (~peek~ / ~next~ refactor).
 
-** TODO 23. Awkward cursor handling
-The ~self.column - 1~ indexing throughout the lexer is a big part of why there are so many off-by-one bugs there. A separate ~pos~ field, with ~column~ only used for reporting, would remove most of them.
+** DONE 23. Awkward cursor handling
+The ~self.column - 1~ indexing throughout the lexer was a big part of why there were so many off-by-one bugs there.
 
 Parser half fixed by the ~peek~ / ~next~ refactor: ~current~ and ~errors~ are now fields, and tokens are read through ~peek()~, ~peek_next()~ and ~next()~, which return ~None~ at end of input and never move past EOF. This also fixed a panic: ~fn f(a: Int~ used to index past the end of the token list.
+
+Lexer half fixed the same way. The lexer keeps the current line's graphemes and a 0-based ~pos~ that's only used for indexing. Graphemes are read through ~peek()~, ~next()~ and ~next_if(pred)~, which return ~None~ at the end of the line. Reported columns come from ~column()~ (the next grapheme) and ~last_column()~ (the one just consumed). The scanning functions get their start column as an argument instead of working it out from ~column - 1~ or ~- 2~, and ~error()~ / ~push()~ helpers replace the repeated ~LexError::new~ / ~Token::new~ calls. Tokens and error columns are unchanged, except that "expected character after '\'" now points at the backslash instead of one column before it.
 
 ** TODO 24. Type niggles
 - +~&'a Vec<Token>~ would be better as ~&'a [Token]~.+ (done in the ~peek~ / ~next~ refactor)

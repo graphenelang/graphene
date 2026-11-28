@@ -16,14 +16,19 @@
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
 use unicode_categories::UnicodeCategories;
-use unicode_segmentation::{Graphemes, UnicodeSegmentation};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::token::{Token, TokenType};
 
 pub struct Lexer<'a> {
     source: &'a str,
+    /// The current line, used in error messages.
+    line_text: &'a str,
+    /// The graphemes of the current line.
+    graphemes: Vec<&'a str>,
+    /// Index into `graphemes` of the next grapheme to read.
+    pos: usize,
     line: usize,
-    column: usize,
     tokens: Vec<Token>,
     errors: Vec<LexError>,
 }
@@ -69,87 +74,105 @@ fn is_operator_char(c: char) -> bool {
     c.is_symbol() || c.is_punctuation()
 }
 
+/// The first `char` of a grapheme, which decides what kind of token it starts.
+fn first_char(grapheme: &str) -> char {
+    grapheme.chars().next().unwrap_or('\0')
+}
+
 impl<'a> Lexer<'a> {
     #[must_use]
     pub fn new(source: &'a str) -> Self {
         Lexer {
             source,
+            line_text: "",
+            graphemes: Vec::new(),
+            pos: 0,
             line: 1,
-            column: 1,
             tokens: Vec::new(),
             errors: Vec::new(),
         }
     }
 
-    pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<LexError>> {
-        let lines: Vec<Graphemes<'a>> = self
-            .source
-            .split('\n')
-            .map(|line| line.graphemes(true))
-            .collect();
+    // Cursor helpers. They only look at the current line, and return `None`
+    // at its end.
 
-        for line in lines {
-            self.column = 1;
-            let graphemes: Vec<&str> = line.collect();
-            while self.column - 1 < graphemes.len() {
-                let grapheme = graphemes[self.column - 1];
-                self.column += 1;
+    /// The next grapheme, without consuming it.
+    fn peek(&self) -> Option<&'a str> {
+        self.graphemes.get(self.pos).copied()
+    }
+
+    /// Consumes and returns the next grapheme.
+    fn next(&mut self) -> Option<&'a str> {
+        let grapheme = self.peek()?;
+        self.pos += 1;
+        Some(grapheme)
+    }
+
+    /// Consumes and returns the next grapheme if its first char matches `pred`.
+    fn next_if(&mut self, pred: impl Fn(char) -> bool) -> Option<&'a str> {
+        let grapheme = self.peek().filter(|g| pred(first_char(g)))?;
+        self.pos += 1;
+        Some(grapheme)
+    }
+
+    /// True if the next grapheme's first char matches `pred`.
+    fn peek_is(&self, pred: impl Fn(char) -> bool) -> bool {
+        self.peek().is_some_and(|g| pred(first_char(g)))
+    }
+
+    /// The 1-based column of the next grapheme.
+    fn column(&self) -> usize {
+        self.pos + 1
+    }
+
+    /// The 1-based column of the grapheme last consumed.
+    fn last_column(&self) -> usize {
+        self.pos
+    }
+
+    fn error(&mut self, column: usize, message: impl Into<String>) {
+        self.errors.push(LexError::new(
+            self.line_text.to_owned(),
+            self.line,
+            column,
+            message.into(),
+        ));
+    }
+
+    fn push(&mut self, token_type: TokenType, value: String, column: usize) {
+        self.tokens
+            .push(Token::new(token_type, value, self.line, column));
+    }
+
+    pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<LexError>> {
+        for line_text in self.source.split('\n') {
+            self.line_text = line_text;
+            self.graphemes = line_text.graphemes(true).collect();
+            self.pos = 0;
+
+            loop {
+                let column = self.column();
+                let Some(grapheme) = self.next() else {
+                    break;
+                };
                 match grapheme {
-                    "{" => {
-                        self.tokens.push(Token::new(
-                            TokenType::Lbrace,
-                            grapheme.to_string(),
-                            self.line,
-                            self.column - 1,
-                        ));
-                    }
-                    "}" => {
-                        self.tokens.push(Token::new(
-                            TokenType::Rbrace,
-                            grapheme.to_string(),
-                            self.line,
-                            self.column - 1,
-                        ));
-                    }
-                    "(" => {
-                        self.tokens.push(Token::new(
-                            TokenType::Lparen,
-                            grapheme.to_string(),
-                            self.line,
-                            self.column - 1,
-                        ));
-                    }
-                    ")" => {
-                        self.tokens.push(Token::new(
-                            TokenType::Rparen,
-                            grapheme.to_string(),
-                            self.line,
-                            self.column - 1,
-                        ));
-                    }
-                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                        self.number(&graphemes);
-                    }
-                    "'" => {
-                        self.character(&graphemes);
-                    }
-                    "\"" => {
-                        self.string(&graphemes);
-                    }
+                    "{" => self.push(TokenType::Lbrace, grapheme.to_owned(), column),
+                    "}" => self.push(TokenType::Rbrace, grapheme.to_owned(), column),
+                    "(" => self.push(TokenType::Lparen, grapheme.to_owned(), column),
+                    ")" => self.push(TokenType::Rparen, grapheme.to_owned(), column),
+                    "'" => self.character(column),
+                    "\"" => self.string(column),
                     _ => {
-                        let c = grapheme.chars().next().unwrap_or('\0');
-                        if c.is_whitespace() {
+                        let c = first_char(grapheme);
+                        if c.is_ascii_digit() {
+                            self.number(grapheme, column);
+                        } else if c.is_whitespace() {
                         } else if is_name_char(c) {
-                            self.name_or_keyword(&graphemes);
+                            self.name_or_keyword(grapheme, column);
                         } else if is_operator_char(c) {
-                            self.operator(&graphemes);
+                            self.operator(grapheme, column);
                         } else {
-                            self.errors.push(LexError::new(
-                                graphemes.concat(),
-                                self.line,
-                                self.column - 1,
-                                format!("Unexpected character: {grapheme}"),
-                            ));
+                            self.error(column, format!("Unexpected character: {grapheme}"));
                         }
                     }
                 }
@@ -163,7 +186,7 @@ impl<'a> Lexer<'a> {
                 TokenType::EOF,
                 "".to_owned(),
                 self.line - 1,
-                self.column,
+                self.column(),
             ));
             Ok(&self.tokens)
         } else {
@@ -171,118 +194,77 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn number(&mut self, graphemes: &[&str]) {
-        let token_col = self.column - 1;
+    /// A number literal; `first` is its first digit, already consumed.
+    fn number(&mut self, first: &str, column: usize) {
         let mut is_float = false;
         let mut is_scientific = false;
-        let mut number = graphemes[self.column - 2].to_string();
-        while self.column - 1 < graphemes.len() {
-            let grapheme = graphemes[self.column - 1];
-            if grapheme.chars().next().unwrap_or('\0').is_ascii_digit() {
+        let mut number = first.to_owned();
+        while let Some(grapheme) = self.peek() {
+            if first_char(grapheme).is_ascii_digit() {
                 number.push_str(grapheme);
-                self.column += 1;
+                self.next();
             } else if grapheme == "." {
                 if is_float {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column,
-                        "number may not contain multiple fractional parts".to_owned(),
-                    ));
+                    self.error(
+                        self.column(),
+                        "number may not contain multiple fractional parts",
+                    );
                     return;
                 }
                 is_float = true;
                 number.push_str(grapheme);
-                self.column += 1;
-                if self.column > graphemes.len()
-                    || !(graphemes[self.column - 1]
-                        .chars()
-                        .next()
-                        .unwrap_or('\0')
-                        .is_ascii_digit())
-                {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column - 1,
-                        "expected at least one digit after '.'".to_owned(),
-                    ));
+                self.next();
+                if !self.peek_is(|c| c.is_ascii_digit()) {
+                    self.error(self.last_column(), "expected at least one digit after '.'");
                     return;
                 }
             } else if grapheme == "_" {
-                self.column += 1;
+                self.next();
             } else if grapheme == "e" || grapheme == "E" {
                 if is_scientific {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column,
-                        "number may not contain multiple exponential parts".to_owned(),
-                    ));
+                    self.error(
+                        self.column(),
+                        "number may not contain multiple exponential parts",
+                    );
                     return;
                 }
                 is_float = true;
                 is_scientific = true;
                 number.push_str(grapheme);
-                self.column += 1;
-                if self.column > graphemes.len() {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column - 1,
-                        "expected at least one digit after 'e'".to_owned(),
-                    ));
+                self.next();
+                if self.peek().is_none() {
+                    self.error(self.last_column(), "expected at least one digit after 'e'");
                     return;
                 }
-                if graphemes[self.column - 1] == "+" || graphemes[self.column - 1] == "-" {
-                    number.push_str(graphemes[self.column - 1]);
-                    self.column += 1;
+                if let Some(sign) = self.next_if(|c| c == '+' || c == '-') {
+                    number.push_str(sign);
                 }
-                if self.column - 1 < graphemes.len()
-                    && graphemes[self.column - 1]
-                        .chars()
-                        .next()
-                        .unwrap_or('\0')
-                        .is_ascii_digit()
-                {
-                    number.push_str(graphemes[self.column - 1]);
-                    self.column += 1;
+                if let Some(digit) = self.next_if(|c| c.is_ascii_digit()) {
+                    number.push_str(digit);
                 } else {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column - 1,
-                        "expected at least one digit in exponent".to_owned(),
-                    ));
+                    self.error(
+                        self.last_column(),
+                        "expected at least one digit in exponent",
+                    );
                     return;
                 }
             } else {
                 break;
             }
         }
-        self.tokens.push(Token::new(
-            if is_float {
-                TokenType::Float
-            } else {
-                TokenType::Integer
-            },
-            number,
-            self.line,
-            token_col,
-        ));
+        let token_type = if is_float {
+            TokenType::Float
+        } else {
+            TokenType::Integer
+        };
+        self.push(token_type, number, column);
     }
 
-    fn name_or_keyword(&mut self, graphemes: &[&str]) {
-        let token_col = self.column - 1;
-        let mut name = graphemes[self.column - 2].to_string();
-        while self.column - 1 < graphemes.len() {
-            let grapheme = graphemes[self.column - 1];
-            if is_name_char(grapheme.chars().next().unwrap_or('\0')) {
-                name.push_str(grapheme);
-                self.column += 1;
-            } else {
-                break;
-            }
+    /// A name or keyword; `first` is its first grapheme, already consumed.
+    fn name_or_keyword(&mut self, first: &str, column: usize) {
+        let mut name = first.to_owned();
+        while let Some(grapheme) = self.next_if(is_name_char) {
+            name.push_str(grapheme);
         }
 
         let token_type = match name.as_str() {
@@ -312,18 +294,15 @@ impl<'a> Lexer<'a> {
             _ => TokenType::Name,
         };
 
-        self.tokens
-            .push(Token::new(token_type, name, self.line, token_col));
+        self.push(token_type, name, column);
     }
 
     /// Operators are always a single grapheme. Multi-grapheme operators
     /// (`==`, `<<`, `->`, ...) are assembled by the parser from adjacent tokens.
-    fn operator(&mut self, graphemes: &[&str]) {
-        let token_col = self.column - 1;
-        let operator = graphemes[self.column - 2];
-
-        if operator == "/" && graphemes.get(self.column - 1) == Some(&"/") {
-            self.comment(graphemes);
+    fn operator(&mut self, operator: &str, column: usize) {
+        if operator == "/" && self.peek() == Some("/") {
+            // A comment runs to the end of the line.
+            self.pos = self.graphemes.len();
             return;
         }
 
@@ -336,304 +315,147 @@ impl<'a> Lexer<'a> {
             _ => TokenType::Operator,
         };
 
-        self.tokens.push(Token::new(
-            token_type,
-            operator.to_owned(),
-            self.line,
-            token_col,
-        ));
+        self.push(token_type, operator.to_owned(), column);
     }
 
-    fn comment(&mut self, graphemes: &[&str]) {
-        while self.column - 1 < graphemes.len() {
-            if graphemes[self.column - 1] == "\n" {
-                break;
-            }
-            self.column += 1;
-        }
-    }
-
-    fn character(&mut self, graphemes: &[&str]) {
-        let token_col = self.column - 1;
-        if self.column > graphemes.len() {
-            self.errors.push(LexError::new(
-                graphemes.concat(),
-                self.line,
-                self.column - 1,
-                "expected character after '".to_owned(),
-            ));
+    /// A character literal; the opening `'` at `column` is already consumed.
+    fn character(&mut self, column: usize) {
+        if self.peek().is_none() {
+            self.error(self.last_column(), "expected character after '");
         }
         let mut char_value = String::with_capacity(1);
         let mut char_len = 0;
-        while self.column - 1 < graphemes.len() {
-            let grapheme = graphemes[self.column - 1];
+        while let Some(grapheme) = self.peek() {
             if grapheme == "\\" {
-                if self.column < graphemes.len() {
-                    self.column += 1;
-                    match graphemes[self.column - 1] {
-                        "a" => {
-                            char_value.push('\x07');
-                            self.column += 1;
+                let escape_column = self.column();
+                self.next();
+                let Some(escape) = self.next() else {
+                    self.error(escape_column, "expected character after '\\'");
+                    return;
+                };
+                match escape {
+                    "a" => char_value.push('\x07'),
+                    "b" => char_value.push('\x08'),
+                    "f" => char_value.push('\x0C'),
+                    "n" => char_value.push('\n'),
+                    "r" => char_value.push('\r'),
+                    "t" => char_value.push('\t'),
+                    "v" => char_value.push('\x0B'),
+                    "\\" => char_value.push('\\'),
+                    "\"" => char_value.push('"'),
+                    "'" => char_value.push('\''),
+                    "0" => char_value.push('\0'),
+                    "u" | "U" => {
+                        let mut digits = String::with_capacity(6);
+                        while digits.len() < 6 {
+                            let Some(digit) = self.next_if(|c| c.is_ascii_hexdigit()) else {
+                                break;
+                            };
+                            digits.push_str(digit);
                         }
-                        "b" => {
-                            char_value.push('\x08');
-                            self.column += 1;
-                        }
-                        "f" => {
-                            char_value.push('\x0C');
-                            self.column += 1;
-                        }
-                        "n" => {
-                            char_value.push('\n');
-                            self.column += 1;
-                        }
-                        "r" => {
-                            char_value.push('\r');
-                            self.column += 1;
-                        }
-                        "t" => {
-                            char_value.push('\t');
-                            self.column += 1;
-                        }
-                        "v" => {
-                            char_value.push('\x0B');
-                            self.column += 1;
-                        }
-                        "\\" => {
-                            char_value.push('\\');
-                            self.column += 1;
-                        }
-                        "\"" => {
-                            char_value.push('"');
-                            self.column += 1;
-                        }
-                        "'" => {
-                            char_value.push('\'');
-                            self.column += 1;
-                        }
-                        "0" => {
-                            char_value.push('\0');
-                            self.column += 1;
-                        }
-                        "u" | "U" => {
-                            let mut escape = String::with_capacity(6);
-                            self.column += 1;
-                            while self.column - 1 < graphemes.len()
-                                && graphemes[self.column - 1]
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('\0')
-                                    .is_ascii_hexdigit()
-                            {
-                                if escape.len() == 6 {
-                                    break;
-                                }
-                                escape.push_str(graphemes[self.column - 1]);
-                                self.column += 1;
-                            }
-                            if escape.len() != 4 && escape.len() != 6 {
-                                self.errors.push(LexError::new(
-                                    graphemes.concat(),
-                                    self.line,
-                                    self.column - 1,
-                                    "expected 4 or 6 hex digits after \\u".to_owned(),
-                                ));
-                                return;
-                            }
-                            let codepoint = u32::from_str_radix(&escape, 16).unwrap_or(0);
-                            char_value.push(char::from_u32(codepoint).unwrap_or('\0'));
-                        }
-                        _ => {
-                            self.errors.push(LexError::new(
-                                graphemes.concat(),
-                                self.line,
-                                self.column - 1,
-                                format!(
-                                    "invalid escape sequence: \\{}",
-                                    graphemes[self.column - 1]
-                                ),
-                            ));
+                        if digits.len() != 4 && digits.len() != 6 {
+                            self.error(self.last_column(), "expected 4 or 6 hex digits after \\u");
                             return;
                         }
+                        let codepoint = u32::from_str_radix(&digits, 16).unwrap_or(0);
+                        char_value.push(char::from_u32(codepoint).unwrap_or('\0'));
                     }
-                    char_len += 1;
-                } else {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column - 1,
-                        "expected character after '\\'".to_owned(),
-                    ));
-                    return;
+                    _ => {
+                        self.error(
+                            escape_column,
+                            format!("invalid escape sequence: \\{escape}"),
+                        );
+                        return;
+                    }
                 }
+                char_len += 1;
             } else if grapheme == "'" {
                 break;
             } else {
                 char_value.push_str(grapheme);
-                self.column += 1;
+                self.next();
                 char_len += grapheme.chars().count();
             }
         }
 
-        if self.column > graphemes.len() || graphemes[self.column - 1] != "'" {
-            self.errors.push(LexError::new(
-                graphemes.concat(),
-                self.line,
-                self.column - 1,
-                "unterminated character literal".to_owned(),
-            ));
+        if self.peek() != Some("'") {
+            self.error(self.last_column(), "unterminated character literal");
             return;
         }
 
         if char_len != 1 {
-            self.errors.push(LexError::new(
-                graphemes.concat(),
-                self.line,
-                self.column - 1,
-                "character literal must consist of a single character or escape sequence"
-                    .to_owned(),
-            ));
+            self.error(
+                self.last_column(),
+                "character literal must consist of a single character or escape sequence",
+            );
         }
 
-        self.column += 1;
+        self.next(); // consume the closing '
 
-        self.tokens.push(Token::new(
-            TokenType::Char,
-            char_value,
-            self.line,
-            token_col,
-        ));
+        self.push(TokenType::Char, char_value, column);
     }
 
-    fn string(&mut self, graphemes: &[&str]) {
-        let token_col = self.column - 1;
-
+    /// A string literal; the opening `"` at `column` is already consumed.
+    fn string(&mut self, column: usize) {
         let mut string_value = String::with_capacity(16);
-        while self.column - 1 < graphemes.len() {
-            let grapheme = graphemes[self.column - 1];
+        while let Some(grapheme) = self.peek() {
             if grapheme == "\\" {
-                if self.column < graphemes.len() {
-                    self.column += 1;
-                    match graphemes[self.column - 1] {
-                        "a" => {
-                            string_value.push('\x07');
-                            self.column += 1;
+                let escape_column = self.column();
+                self.next();
+                let Some(escape) = self.next() else {
+                    self.error(escape_column, "expected character after '\\'");
+                    return;
+                };
+                match escape {
+                    "a" => string_value.push('\x07'),
+                    "b" => string_value.push('\x08'),
+                    "f" => string_value.push('\x0C'),
+                    "n" => string_value.push('\n'),
+                    "r" => string_value.push('\r'),
+                    "t" => string_value.push('\t'),
+                    "v" => string_value.push('\x0B'),
+                    "\\" => string_value.push('\\'),
+                    "\"" => string_value.push('"'),
+                    "'" => string_value.push('\''),
+                    "0" => string_value.push('\0'),
+                    "u" | "U" => {
+                        let mut digits = String::with_capacity(6);
+                        while digits.len() < 6 {
+                            let Some(digit) = self.next_if(|c| c.is_ascii_hexdigit()) else {
+                                break;
+                            };
+                            digits.push_str(digit);
                         }
-                        "b" => {
-                            string_value.push('\x08');
-                            self.column += 1;
-                        }
-                        "f" => {
-                            string_value.push('\x0C');
-                            self.column += 1;
-                        }
-                        "n" => {
-                            string_value.push('\n');
-                            self.column += 1;
-                        }
-                        "r" => {
-                            string_value.push('\r');
-                            self.column += 1;
-                        }
-                        "t" => {
-                            string_value.push('\t');
-                            self.column += 1;
-                        }
-                        "v" => {
-                            string_value.push('\x0B');
-                            self.column += 1;
-                        }
-                        "\\" => {
-                            string_value.push('\\');
-                            self.column += 1;
-                        }
-                        "\"" => {
-                            string_value.push('"');
-                            self.column += 1;
-                        }
-                        "'" => {
-                            string_value.push('\'');
-                            self.column += 1;
-                        }
-                        "0" => {
-                            string_value.push('\0');
-                            self.column += 1;
-                        }
-                        "u" | "U" => {
-                            let mut escape = String::with_capacity(6);
-                            self.column += 1;
-                            while self.column - 1 < graphemes.len()
-                                && graphemes[self.column - 1]
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('\0')
-                                    .is_ascii_hexdigit()
-                            {
-                                if escape.len() == 6 {
-                                    break;
-                                }
-                                escape.push_str(graphemes[self.column - 1]);
-                                self.column += 1;
-                            }
-                            if escape.len() != 4 && escape.len() != 6 {
-                                self.errors.push(LexError::new(
-                                    graphemes.concat(),
-                                    self.line,
-                                    self.column - 1,
-                                    "expected 4 or 6 hex digits after \\u".to_owned(),
-                                ));
-                                return;
-                            }
-                            let codepoint = u32::from_str_radix(&escape, 16).unwrap_or(0);
-                            string_value.push(char::from_u32(codepoint).unwrap_or('\0'));
-                        }
-                        _ => {
-                            self.errors.push(LexError::new(
-                                graphemes.concat(),
-                                self.line,
-                                self.column - 1,
-                                format!(
-                                    "invalid escape sequence: \\{}",
-                                    graphemes[self.column - 1]
-                                ),
-                            ));
+                        if digits.len() != 4 && digits.len() != 6 {
+                            self.error(self.last_column(), "expected 4 or 6 hex digits after \\u");
                             return;
                         }
+                        let codepoint = u32::from_str_radix(&digits, 16).unwrap_or(0);
+                        string_value.push(char::from_u32(codepoint).unwrap_or('\0'));
                     }
-                } else {
-                    self.errors.push(LexError::new(
-                        graphemes.concat(),
-                        self.line,
-                        self.column - 1,
-                        "expected character after '\\'".to_owned(),
-                    ));
-                    return;
+                    _ => {
+                        self.error(
+                            escape_column,
+                            format!("invalid escape sequence: \\{escape}"),
+                        );
+                        return;
+                    }
                 }
             } else if grapheme == "\"" {
                 break;
             } else {
-                self.column += 1;
                 string_value.push_str(grapheme);
+                self.next();
             }
         }
 
-        if self.column > graphemes.len() || graphemes[self.column - 1] != "\"" {
-            self.errors.push(LexError::new(
-                graphemes.concat(),
-                self.line,
-                self.column - 1,
-                "unterminated string literal".to_owned(),
-            ));
+        if self.peek() != Some("\"") {
+            self.error(self.last_column(), "unterminated string literal");
         }
 
-        self.column += 1;
+        self.next(); // consume the closing "
 
-        self.tokens.push(Token::new(
-            TokenType::String,
-            string_value,
-            self.line,
-            token_col,
-        ));
+        self.push(TokenType::String, string_value, column);
     }
 }
 
