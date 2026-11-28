@@ -16,6 +16,7 @@
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
 pub mod ast;
+pub mod diagnostic;
 pub mod lexer;
 pub mod parser;
 pub mod token;

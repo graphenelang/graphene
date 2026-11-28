@@ -18,7 +18,10 @@
 use unicode_categories::UnicodeCategories;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::token::{Token, TokenType};
+use crate::{
+    diagnostic::Diagnostic,
+    token::{Token, TokenType},
+};
 
 pub struct Lexer<'a> {
     source: &'a str,
@@ -30,40 +33,7 @@ pub struct Lexer<'a> {
     pos: usize,
     line: usize,
     tokens: Vec<Token>,
-    errors: Vec<LexError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LexError {
-    line: String,
-    line_number: usize,
-    column: usize,
-    message: String,
-}
-
-impl LexError {
-    #[must_use]
-    pub fn new(line: String, line_number: usize, column: usize, message: String) -> Self {
-        LexError {
-            line,
-            line_number,
-            column,
-            message,
-        }
-    }
-}
-
-impl std::fmt::Display for LexError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "{} | {}", self.line_number, self.line)?;
-        let mut i = 0;
-        while i < self.column + 3 {
-            write!(f, " ")?;
-            i += 1;
-        }
-
-        write!(f, "^ {}", self.message)
-    }
+    errors: Vec<Diagnostic>,
 }
 
 fn is_name_char(c: char) -> bool {
@@ -131,12 +101,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn error(&mut self, column: usize, message: impl Into<String>) {
-        self.errors.push(LexError::new(
-            self.line_text.to_owned(),
-            self.line,
-            column,
-            message.into(),
-        ));
+        self.errors
+            .push(Diagnostic::new(message, self.line_text, self.line, column));
     }
 
     fn push(&mut self, token_type: TokenType, value: String, column: usize) {
@@ -144,7 +110,7 @@ impl<'a> Lexer<'a> {
             .push(Token::new(token_type, value, self.line, column));
     }
 
-    pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<LexError>> {
+    pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<Diagnostic>> {
         for line_text in self.source.split('\n') {
             self.line_text = line_text;
             self.graphemes = line_text.graphemes(true).collect();
@@ -318,6 +284,53 @@ impl<'a> Lexer<'a> {
         self.push(token_type, operator.to_owned(), column);
     }
 
+    /// An escape sequence starting at the next grapheme, a `\\`. Returns
+    /// `None` after reporting an error if it is invalid.
+    fn escape(&mut self) -> Option<char> {
+        let escape_column = self.column();
+        self.next(); // consume the backslash
+        let Some(escape) = self.next() else {
+            self.error(escape_column, "expected character after '\\'");
+            return None;
+        };
+        let c = match escape {
+            "a" => '\x07',
+            "b" => '\x08',
+            "f" => '\x0C',
+            "n" => '\n',
+            "r" => '\r',
+            "t" => '\t',
+            "v" => '\x0B',
+            "\\" => '\\',
+            "\"" => '"',
+            "'" => '\'',
+            "0" => '\0',
+            "u" | "U" => {
+                let mut digits = String::with_capacity(6);
+                while digits.len() < 6 {
+                    let Some(digit) = self.next_if(|c| c.is_ascii_hexdigit()) else {
+                        break;
+                    };
+                    digits.push_str(digit);
+                }
+                if digits.len() != 4 && digits.len() != 6 {
+                    self.error(self.last_column(), "expected 4 or 6 hex digits after \\u");
+                    return None;
+                }
+                let codepoint = u32::from_str_radix(&digits, 16).unwrap_or(0);
+                char::from_u32(codepoint).unwrap_or('\0')
+            }
+            _ => {
+                self.error(
+                    escape_column,
+                    format!("invalid escape sequence: \\{escape}"),
+                );
+                return None;
+            }
+        };
+        Some(c)
+    }
+
     /// A character literal; the opening `'` at `column` is already consumed.
     fn character(&mut self, column: usize) {
         if self.peek().is_none() {
@@ -327,47 +340,8 @@ impl<'a> Lexer<'a> {
         let mut char_len = 0;
         while let Some(grapheme) = self.peek() {
             if grapheme == "\\" {
-                let escape_column = self.column();
-                self.next();
-                let Some(escape) = self.next() else {
-                    self.error(escape_column, "expected character after '\\'");
-                    return;
-                };
-                match escape {
-                    "a" => char_value.push('\x07'),
-                    "b" => char_value.push('\x08'),
-                    "f" => char_value.push('\x0C'),
-                    "n" => char_value.push('\n'),
-                    "r" => char_value.push('\r'),
-                    "t" => char_value.push('\t'),
-                    "v" => char_value.push('\x0B'),
-                    "\\" => char_value.push('\\'),
-                    "\"" => char_value.push('"'),
-                    "'" => char_value.push('\''),
-                    "0" => char_value.push('\0'),
-                    "u" | "U" => {
-                        let mut digits = String::with_capacity(6);
-                        while digits.len() < 6 {
-                            let Some(digit) = self.next_if(|c| c.is_ascii_hexdigit()) else {
-                                break;
-                            };
-                            digits.push_str(digit);
-                        }
-                        if digits.len() != 4 && digits.len() != 6 {
-                            self.error(self.last_column(), "expected 4 or 6 hex digits after \\u");
-                            return;
-                        }
-                        let codepoint = u32::from_str_radix(&digits, 16).unwrap_or(0);
-                        char_value.push(char::from_u32(codepoint).unwrap_or('\0'));
-                    }
-                    _ => {
-                        self.error(
-                            escape_column,
-                            format!("invalid escape sequence: \\{escape}"),
-                        );
-                        return;
-                    }
-                }
+                let Some(c) = self.escape() else { return };
+                char_value.push(c);
                 char_len += 1;
             } else if grapheme == "'" {
                 break;
@@ -400,47 +374,8 @@ impl<'a> Lexer<'a> {
         let mut string_value = String::with_capacity(16);
         while let Some(grapheme) = self.peek() {
             if grapheme == "\\" {
-                let escape_column = self.column();
-                self.next();
-                let Some(escape) = self.next() else {
-                    self.error(escape_column, "expected character after '\\'");
-                    return;
-                };
-                match escape {
-                    "a" => string_value.push('\x07'),
-                    "b" => string_value.push('\x08'),
-                    "f" => string_value.push('\x0C'),
-                    "n" => string_value.push('\n'),
-                    "r" => string_value.push('\r'),
-                    "t" => string_value.push('\t'),
-                    "v" => string_value.push('\x0B'),
-                    "\\" => string_value.push('\\'),
-                    "\"" => string_value.push('"'),
-                    "'" => string_value.push('\''),
-                    "0" => string_value.push('\0'),
-                    "u" | "U" => {
-                        let mut digits = String::with_capacity(6);
-                        while digits.len() < 6 {
-                            let Some(digit) = self.next_if(|c| c.is_ascii_hexdigit()) else {
-                                break;
-                            };
-                            digits.push_str(digit);
-                        }
-                        if digits.len() != 4 && digits.len() != 6 {
-                            self.error(self.last_column(), "expected 4 or 6 hex digits after \\u");
-                            return;
-                        }
-                        let codepoint = u32::from_str_radix(&digits, 16).unwrap_or(0);
-                        string_value.push(char::from_u32(codepoint).unwrap_or('\0'));
-                    }
-                    _ => {
-                        self.error(
-                            escape_column,
-                            format!("invalid escape sequence: \\{escape}"),
-                        );
-                        return;
-                    }
-                }
+                let Some(c) = self.escape() else { return };
+                string_value.push(c);
             } else if grapheme == "\"" {
                 break;
             } else {

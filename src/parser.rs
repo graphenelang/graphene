@@ -22,38 +22,9 @@ use crate::{
         ComponentInitializer, Declaration, Decorator, EntityDeclaration, Expression, FunctionName,
         Operator, OperatorItem, OperatorRole, Pragma, Program, StorageType, Type,
     },
+    diagnostic::Diagnostic,
     token::{Token, TokenType},
 };
-
-pub struct ParseError {
-    pub message: String,
-    pub line_number: usize,
-    pub line: String,
-    pub column: usize,
-}
-impl ParseError {
-    pub fn new(message: String, line: String, line_number: usize, column: usize) -> Self {
-        ParseError {
-            message,
-            line,
-            line_number,
-            column,
-        }
-    }
-}
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "{} | {}", self.line_number, self.line)?;
-        let mut i = 0;
-        while i < self.column + 3 {
-            write!(f, " ")?;
-            i += 1;
-        }
-
-        write!(f, "^ {}", self.message)
-    }
-}
 
 /// True if `token` is punctuation or an operator, as opposed to a name,
 /// keyword or literal. Symbol tokens are always one grapheme wide.
@@ -88,7 +59,7 @@ pub struct Parser<'a> {
     tokens: &'a [Token],
     lines: Vec<&'a str>,
     current: usize,
-    errors: Vec<ParseError>,
+    errors: Vec<Diagnostic>,
 }
 
 impl<'a> Parser<'a> {
@@ -164,9 +135,9 @@ impl<'a> Parser<'a> {
     /// Records an error at the current token.
     fn error(&mut self, message: impl Into<String>) {
         let token = self.current_token();
-        self.errors.push(ParseError::new(
-            message.into(),
-            self.lines[token.line - 1].to_owned(),
+        self.errors.push(Diagnostic::new(
+            message,
+            self.lines[token.line - 1],
             token.line,
             token.column,
         ));
@@ -227,7 +198,7 @@ impl<'a> Parser<'a> {
 
     // ---- grammar ----
 
-    pub fn parse(mut self) -> Result<Program<'a>, Vec<ParseError>> {
+    pub fn parse(mut self) -> Result<Program<'a>, Vec<Diagnostic>> {
         let program = self.program();
 
         if self.peek().is_some() {
