@@ -166,6 +166,7 @@ dependencies = [
  "rustyline",
  "unicode-normalization",
  "unicode-segmentation",
+ "unicode-width",
  "unicode_categories",
 ]
 

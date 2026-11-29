@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the ~dyn~ fix (item 15).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the caret fix (item 18).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -73,8 +73,10 @@ Every bad escape had the same problem. After ~escape()~ failed, ~character()~ / 
 ** TODO 17. Error cascades
 After an error the top-level loop skips one token and tries again, so one mistake turns into 3–4 "expected decorator or declaration" errors. Skipping ahead to the next declaration keyword or ~}~ would fix this.
 
-** TODO 18. Caret is misaligned on line 10 and up
-The ~column + 3~ padding ([[file:src/diagnostic.rs::47][src/diagnostic.rs:47]]) assumes a one-digit line number. Tabs and wide characters will misalign it too.
+** DONE 18. Caret was misaligned on line 10 and up
+The ~column + 3~ padding assumed a one-digit line number, and one screen column per grapheme. ~Diagnostic~ now pads by the real width of the line-number gutter plus the display width of each grapheme before the caret (from the ~unicode-width~ crate). Tabs are copied into the caret line, so they line up at any tab size. Tests are in ~src/diagnostic.rs~.
+
+Known limitation: complex scripts still aren't handled well, so the caret can be off on lines that use them. Some of that is down to terminal limitations, but terminal support for complex scripts is improving, so this is worth revisiting.
 
 * Bad practice / maintainability
 ** DONE 19. Lifetimes tied to the parser
