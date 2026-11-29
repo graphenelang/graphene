@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the caret fix (item 18).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the error recovery change (item 17).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -35,7 +35,7 @@ The bounds check was ~self.column < graphemes.len()~ where it should have been ~
 ~tok != Operator && value != ">"~ stopped at any operator, so ~Foo<*T>~ and ~Foo<[Int; 3]>~ ended immediately and the operator got consumed as if it were the ~>~. Fixed by replacing the loop with ~self.list(">", Self::type_declaration)~.
 
 ** TODO 9. ~todo!("component")~ is reachable from user input
-[[file:src/parser.rs::331][src/parser.rs:331]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
+[[file:src/parser.rs::372][src/parser.rs:372]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
 
 ** DONE 10. The infix/assignment rewind was broken
 When it saw ~=~, ~operators()~ rewound ~current~ to the right-hand side instead of the ~=~, so ~assignment()~ never saw it. The ~suffix~ logic (the closing half of enclosing operators like ~|x|~ and ~a[i]~) also guessed closers from the next token, which failed on ~a + b - -c~ and on ~|a|~ at the end of a statement.
@@ -70,8 +70,10 @@ Every bad escape had the same problem. After ~escape()~ failed, ~character()~ / 
 ** TODO 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
 ~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
 
-** TODO 17. Error cascades
-After an error the top-level loop skips one token and tries again, so one mistake turns into 3–4 "expected decorator or declaration" errors. Skipping ahead to the next declaration keyword or ~}~ would fix this.
+** DONE 17. Error cascades
+After an error the top-level loop skipped one token and tried again, so one mistake turned into 3–4 "expected decorator or declaration" errors. Now ~synchronize()~ skips to the next token that can start a top-level item, outside any braces opened by the failed item, so the rest of a body (and any declarations nested in it) is skipped too. ~consume()~ and the other error sites no longer skip a token themselves, so a declaration right where the error is isn't lost (~fn f()~ followed by ~fn g() { … }~).
+
+Recovery is per top-level item: only the first error in a function body is reported. A missing ~}~ hides errors in the rest of the file until it's fixed.
 
 ** DONE 18. Caret was misaligned on line 10 and up
 The ~column + 3~ padding assumed a one-digit line number, and one screen column per grapheme. ~Diagnostic~ now pads by the real width of the line-number gutter plus the display width of each grapheme before the caret (from the ~unicode-width~ crate). Tabs are copied into the caret line, so they line up at any tab size. Tests are in ~src/diagnostic.rs~.

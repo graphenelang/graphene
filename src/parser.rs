@@ -155,7 +155,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes the current token if it has type `expected`. Otherwise records
-    /// `message` and skips the token.
+    /// `message` and fails.
     fn consume(&mut self, expected: TokenType, message: &str) -> Result<&'a Token, ()> {
         match self.peek() {
             Some(token) if token.token_type == expected => {
@@ -164,10 +164,52 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.error(message);
-                self.next();
                 Err(())
             }
         }
+    }
+
+    /// After an error in the top-level item starting at token index `start`,
+    /// skips to the next top-level item. Braces are balanced from `start`, so
+    /// declarations nested in the failed item are skipped with it.
+    fn synchronize(&mut self, start: usize) {
+        if self.current == start {
+            self.next(); // always make progress
+        }
+
+        let depth_after = |depth: usize, token: &Token| match token.token_type {
+            TokenType::Lbrace => depth + 1,
+            TokenType::Rbrace => depth.saturating_sub(1),
+            _ => depth,
+        };
+        let mut depth = self.tokens[start..self.current].iter().fold(0, depth_after);
+        while let Some(token) = self.peek() {
+            if depth == 0 && self.at_declaration_start() {
+                break;
+            }
+            depth = depth_after(depth, token);
+            self.next();
+        }
+    }
+
+    /// True if the current token can start a top-level item. `const`, `dyn` and
+    /// `mut` only count before `entity`, so a misplaced one (e.g. in a
+    /// parameter list) isn't taken for a declaration.
+    fn at_declaration_start(&self) -> bool {
+        self.peek().is_some_and(|token| match token.token_type {
+            TokenType::At
+            | TokenType::Entity
+            | TokenType::Fn
+            | TokenType::Extern
+            | TokenType::Enum
+            | TokenType::System
+            | TokenType::Decorator
+            | TokenType::Macro => true,
+            TokenType::Const | TokenType::Dyn | TokenType::Mut => self
+                .peek_next()
+                .is_some_and(|next| next.token_type == TokenType::Entity),
+            _ => false,
+        })
     }
 
     /// Parses `open item, item, ... close`, where `close` is a symbol such as
@@ -215,23 +257,23 @@ impl<'a> Parser<'a> {
     fn program(&mut self) -> Program<'a> {
         let mut program = Program::new();
         while let Some(token) = self.peek() {
-            match token.token_type {
+            let start = self.current;
+            let result = match token.token_type {
                 TokenType::Operator => {
                     self.error("expected pragma or declaration");
-                    self.next();
+                    Err(())
                 }
                 TokenType::At if self.is_joined("@", "@") => {
                     self.next();
                     self.next(); // consume "@@"
-                    if let Ok(pragma) = self.pragma() {
-                        program.pragmas.push(pragma);
-                    }
+                    self.pragma().map(|pragma| program.pragmas.push(pragma))
                 }
-                _ => {
-                    if let Ok(declaration) = self.declaration() {
-                        program.declarations.push(declaration);
-                    }
-                }
+                _ => self
+                    .declaration()
+                    .map(|declaration| program.declarations.push(declaration)),
+            };
+            if result.is_err() {
+                self.synchronize(start);
             }
         }
 
@@ -318,7 +360,6 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.error("expected decorator or declaration");
-                self.next();
                 Err(())
             }
         }
@@ -470,13 +511,11 @@ impl<'a> Parser<'a> {
             FunctionName::Operator(self.next_operator(run, OperatorRole::Prefix).tokens)
         } else {
             self.error("expected function name");
-            self.next();
             return Err(());
         };
 
         if !self.check(TokenType::Lparen) {
             self.error("expected (");
-            self.next();
             return Err(());
         }
         let parameters = self.list(")", |p| {
@@ -869,6 +908,77 @@ mod tests {
         // A lone `=` is assignment, not an operator.
         let errors = function_names("fn = () { 1 }").unwrap_err();
         assert_eq!(errors[0], "expected function name");
+    }
+
+    /// Parses `source`, which must fail, and returns `(line, message)` for
+    /// each error.
+    fn errors(source: &str) -> Vec<(usize, String)> {
+        let mut lexer = Lexer::new(source);
+        let tokens = lexer.tokenize().expect("source should lex");
+        Parser::new(source, tokens)
+            .parse()
+            .expect_err("source should not parse")
+            .into_iter()
+            .map(|e| (e.line_number, e.message))
+            .collect()
+    }
+
+    #[test]
+    fn one_error_per_mistake() {
+        let one = |line, message: &str| vec![(line, message.to_owned())];
+
+        // In a body, with more code and a nested declaration after it.
+        assert_eq!(
+            errors("fn f() {\n1 = 2\nfn g() { 3 }\nx = 4\n}\nfn h() { 5 }"),
+            one(2, "invalid assignment target")
+        );
+        // Before the body, and in a nested block.
+        assert_eq!(errors("fn f(a) { a }"), one(1, "expected :"));
+        assert_eq!(errors("fn f(a {Int}) { a }"), one(1, "expected :"));
+        assert_eq!(
+            errors("fn f(mut a: Int) { a }"),
+            one(1, "expected parameter name")
+        );
+        assert_eq!(
+            errors("fn f() { entity e = { 1 } }\nfn g() { 1 }"),
+            one(1, "expected type declaration")
+        );
+        // At the top level.
+        assert_eq!(
+            errors("} } x y\nfn f() { 1 }"),
+            one(1, "expected decorator or declaration")
+        );
+        assert_eq!(errors("+ - x"), one(1, "expected pragma or declaration"));
+        assert_eq!(
+            errors("enum E { A, B }\nfn f() { 1 }"),
+            one(1, "expected decorator or declaration")
+        );
+        // At the end of input.
+        assert_eq!(errors("fn f() { a +"), one(1, "expected expression"));
+        assert_eq!(
+            errors("@inline"),
+            one(1, "expected decorator or declaration")
+        );
+    }
+
+    #[test]
+    fn later_errors_are_still_reported() {
+        assert_eq!(
+            errors("fn f() { 1 = 2 }\nfn g(a) { a }\nfn h() { 1 }\n@@1"),
+            vec![
+                (1, "invalid assignment target".to_owned()),
+                (2, "expected :".to_owned()),
+                (4, "expected pragma name".to_owned()),
+            ]
+        );
+        // The token an error is on can start the next declaration.
+        assert_eq!(
+            errors("fn f()\nfn g() { 1 = 2 }"),
+            vec![
+                (2, "expected {".to_owned()),
+                (2, "invalid assignment target".to_owned()),
+            ]
+        );
     }
 
     #[test]
