@@ -519,6 +519,7 @@ impl<'a> Parser<'a> {
             | TokenType::Entity
             | TokenType::Fn
             | TokenType::Const
+            | TokenType::Dyn
             | TokenType::Mut
             | TokenType::Extern
             | TokenType::Enum
@@ -816,6 +817,15 @@ mod tests {
         assert_eq!(parse_body("⌊x⌋"), ok(&["(⌊:p x ⌋:c)"]));
         // Pairing is left to the secondary parser, so a stray closer parses.
         assert_eq!(parse_body("a- b"), ok(&["(a -:c)", "b"]));
+    }
+
+    #[test]
+    fn entity_storage_types_in_function_bodies() {
+        for (keyword, storage) in [("const", "Const"), ("dyn", "Dyn"), ("mut", "Mut")] {
+            let statements = parse_body(&format!("{keyword} entity e = {{ Pos }}")).unwrap();
+            assert_eq!(statements.len(), 1);
+            assert!(statements[0].contains(&format!("storage_type: {storage},")));
+        }
     }
 
     #[test]

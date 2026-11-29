@@ -1,7 +1,7 @@
 #+TITLE: Code review notes
 #+TODO: TODO | DONE
 
-Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the AST cleanup (item 20).
+Review of the lexer/parser as of ~c3e5ed4~. Line numbers are as of the ~dyn~ fix (item 15).
 
 * Bugs
 ** DONE 1. The lexer test failed on ~main~
@@ -64,8 +64,8 @@ Surrogates or values above ~0x10FFFF~ turned into ~\0~ instead of an error (~unw
 
 Every bad escape had the same problem. After ~escape()~ failed, ~character()~ / ~string()~ returned straight away, and the main loop read the closing quote as the start of a new literal: ~'\q'~ gave three errors and ~"a\qb"~ two. Both now keep scanning to the closing quote, and only stop early when the escape failed at the end of the line. Each case now gives one error, with regression tests.
 
-** TODO 15. ~dyn~ missing inside function bodies
-~expression()~ ([[file:src/parser.rs::515][src/parser.rs:515]]) sends ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~.
+** DONE 15. ~dyn~ missing inside function bodies
+~expression()~ sent ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~, so ~dyn entity e = { … }~ failed inside a function. Fixed, with a regression test (~entity_storage_types_in_function_bodies~).
 
 ** TODO 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
 ~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
