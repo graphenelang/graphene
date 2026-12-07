@@ -71,6 +71,9 @@ pub struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    /// A parser over `tokens`, which were lexed from `source`. The source is
+    /// kept to show lines in diagnostics.
+    #[must_use]
     pub fn new(source: &'a str, tokens: &'a [Token]) -> Self {
         Parser {
             tokens,
@@ -153,13 +156,7 @@ impl<'a> Parser<'a> {
 
     /// Like `peek`, but records `message` and fails at end of input.
     fn peek_or_error(&mut self, message: &str) -> Result<&'a Token, ()> {
-        match self.peek() {
-            Some(token) => Ok(token),
-            None => {
-                self.error(message);
-                Err(())
-            }
-        }
+        self.peek().ok_or_else(|| self.error(message))
     }
 
     /// Like `consume`, but leaves the token in place. For openers that `list`
@@ -294,6 +291,12 @@ impl<'a> Parser<'a> {
 
     // ---- grammar ----
 
+    /// Parses the whole program.
+    ///
+    /// # Errors
+    ///
+    /// Returns every diagnostic found. After an error, parsing resumes at the
+    /// next top-level item, so there's at most one per item.
     pub fn parse(mut self) -> Result<Program<'a>, Vec<Diagnostic>> {
         let program = self.program();
 
@@ -475,11 +478,12 @@ impl<'a> Parser<'a> {
                 p.next();
                 // `onInit` only counts when it's the whole default, so
                 // `onInit + 1` is still an expression.
-                let is_on_init = p.peek().is_some_and(|t| {
-                    t.token_type == TokenType::Name && t.value == "onInit"
-                }) && p.peek_next().is_none_or(|t| {
-                    t.token_type == TokenType::Comma || t.token_type == TokenType::Rbrace
-                });
+                let is_on_init = p
+                    .peek()
+                    .is_some_and(|t| t.token_type == TokenType::Name && t.value == "onInit")
+                    && p.peek_next().is_none_or(|t| {
+                        t.token_type == TokenType::Comma || t.token_type == TokenType::Rbrace
+                    });
                 if is_on_init {
                     p.next();
                     Some(FieldDefault::OnInit)
@@ -491,9 +495,9 @@ impl<'a> Parser<'a> {
             };
 
             Ok(FieldDeclaration {
-                default,
-                field_type,
                 name,
+                field_type,
+                default,
             })
         })?;
 
@@ -508,7 +512,7 @@ impl<'a> Parser<'a> {
     fn where_clause(&mut self) -> Result<Vec<Requirement<'a>>, ()> {
         self.next();
 
-        Ok(self.separated(Self::at_comma, Self::requirement)?)
+        self.separated(Self::at_comma, Self::requirement)
     }
 
     fn requirement(&mut self) -> Result<Requirement<'a>, ()> {
@@ -518,7 +522,7 @@ impl<'a> Parser<'a> {
             decorators.push(self.decorator()?);
         }
 
-        if decorators.len() != 0 && !self.check(TokenType::Fn) {
+        if !decorators.is_empty() && !self.check(TokenType::Fn) {
             self.error("decorators are invalid on non function constraints");
             return Err(());
         }
@@ -574,8 +578,8 @@ impl<'a> Parser<'a> {
                         let field_type = self.type_declaration()?;
                         return Ok(Requirement::Field {
                             generic: token,
-                            field: field,
-                            field_type: field_type,
+                            field,
+                            field_type,
                         });
                     }
 
@@ -602,10 +606,7 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        Ok(Generic {
-            name: name,
-            constraints: constraints,
-        })
+        Ok(Generic { name, constraints })
     }
     fn constraint(&mut self) -> Result<Constraint<'a>, ()> {
         let name = self.consume(TokenType::Name, "expected constraiint name")?;
@@ -888,10 +889,10 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if let [OperatorItem::Operand(_)] = items.as_slice() {
-            if let Some(OperatorItem::Operand(operand)) = items.pop() {
-                return Ok(operand);
-            }
+        if let [OperatorItem::Operand(_)] = items.as_slice()
+            && let Some(OperatorItem::Operand(operand)) = items.pop()
+        {
+            return Ok(operand);
         }
         Ok(Expression::Operators(items))
     }
@@ -1084,8 +1085,13 @@ mod tests {
         }
     }
 
+    /// The expected result of a successful parse, for comparing against one.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "builds the `Ok` that parse results are compared against"
+    )]
     fn ok(statements: &[&str]) -> Result<Vec<String>, Vec<String>> {
-        Ok(statements.iter().map(|s| s.to_string()).collect())
+        Ok(statements.iter().map(ToString::to_string).collect())
     }
 
     #[test]
@@ -1339,10 +1345,15 @@ mod tests {
         let tokens = lexer.tokenize().expect("source should lex");
         match Parser::new(source, tokens).parse() {
             Ok(program) => match &program.declarations[..] {
-                [Declaration::Entity {
-                    entity: EntityDeclaration::Component { field_declarations, .. },
-                    ..
-                }] => Ok(field_declarations
+                [
+                    Declaration::Entity {
+                        entity:
+                            EntityDeclaration::Component {
+                                field_declarations, ..
+                            },
+                        ..
+                    },
+                ] => Ok(field_declarations
                     .iter()
                     .map(|field| {
                         let declaration =
@@ -1363,13 +1374,13 @@ mod tests {
     }
 
     fn render_type(type_: &Type) -> String {
-        let list = |types: &[Type]| types.iter().map(render_type).collect::<Vec<_>>().join(", ");
+        let list = |items: &[Type]| items.iter().map(render_type).collect::<Vec<_>>().join(", ");
         match type_ {
             Type::Entity(name, arguments) if arguments.is_empty() => name.value.clone(),
             Type::Entity(name, arguments) => format!("{}<{}>", name.value, list(arguments)),
             Type::Array(element, length) => format!("[{}; {}]", render_type(element), length.value),
             Type::Slice(element) => format!("[{}]", render_type(element)),
-            Type::Tuple(types) => format!("({})", list(types)),
+            Type::Tuple(elements) => format!("({})", list(elements)),
             other => format!("{other:?}"),
         }
     }
@@ -1380,7 +1391,11 @@ mod tests {
             component_fields(
                 "entity File {\n    name: String,\n    mode: WriteMode = Read,\n    handle: OsHandle = onInit,\n}"
             ),
-            ok(&["name: String", "mode: WriteMode = Read", "handle: OsHandle = onInit"])
+            ok(&[
+                "name: String",
+                "mode: WriteMode = Read",
+                "handle: OsHandle = onInit"
+            ])
         );
         assert_eq!(component_fields("entity Tag {}"), ok(&[]));
         // No trailing comma, and a default that's an operator chain.
@@ -1414,7 +1429,10 @@ mod tests {
     fn component_field_errors() {
         let first = |source| component_fields(source).unwrap_err()[0].clone();
         assert_eq!(first("entity C { x Int }"), "expected ':'");
-        assert_eq!(first("entity C { x: Int y: Int }"), "expected separator or }");
+        assert_eq!(
+            first("entity C { x: Int y: Int }"),
+            "expected separator or }"
+        );
         assert_eq!(first("entity C { x: Int = }"), "expected expression");
         assert_eq!(first("entity C { x: Int, , }"), "expected field name");
         assert_eq!(first("entity C<T> x: Int"), "expected {");
@@ -1425,7 +1443,7 @@ mod tests {
     fn component_requirements(source: &str) -> Result<Vec<String>, Vec<String>> {
         let mut lexer = Lexer::new(source);
         let tokens = lexer.tokenize().expect("source should lex");
-        let constraint = |c: &Constraint| {
+        let render_constraint = |c: &Constraint| {
             if c.arguments.is_empty() {
                 c.name.value.clone()
             } else {
@@ -1435,23 +1453,50 @@ mod tests {
         };
         match Parser::new(source, tokens).parse() {
             Ok(program) => match &program.declarations[..] {
-                [Declaration::Entity {
-                    entity: EntityDeclaration::Component { generics, requirements, .. },
-                    ..
-                }] => {
+                [
+                    Declaration::Entity {
+                        entity:
+                            EntityDeclaration::Component {
+                                generics,
+                                requirements,
+                                ..
+                            },
+                        ..
+                    },
+                ] => {
                     let generics = generics.iter().map(|g| {
-                        let constraints: Vec<String> = g.constraints.iter().map(constraint).collect();
+                        let constraints: Vec<String> =
+                            g.constraints.iter().map(render_constraint).collect();
                         format!("{}: {}", g.name.value, constraints.join(" + "))
                     });
                     let requirements = requirements.iter().map(|r| match r {
-                        Requirement::Function { name, parameters, return_type, .. } => {
-                            let parameters: Vec<String> = parameters.iter().map(render_type).collect();
-                            format!("fn {name}({}) -> {}", parameters.join(", "), render_type(return_type))
+                        Requirement::Function {
+                            name,
+                            parameters,
+                            return_type,
+                            ..
+                        } => {
+                            let parameters: Vec<String> =
+                                parameters.iter().map(render_type).collect();
+                            format!(
+                                "fn {name}({}) -> {}",
+                                parameters.join(", "),
+                                render_type(return_type)
+                            )
                         }
-                        Requirement::Field { generic, field, field_type } => {
-                            format!("{}.{}: {}", generic.value, field.value, render_type(field_type))
+                        Requirement::Field {
+                            generic,
+                            field,
+                            field_type,
+                        } => {
+                            format!(
+                                "{}.{}: {}",
+                                generic.value,
+                                field.value,
+                                render_type(field_type)
+                            )
                         }
-                        Requirement::Constraint(c) => constraint(c),
+                        Requirement::Constraint(c) => render_constraint(c),
                     });
                     Ok(generics.chain(requirements).collect())
                 }

@@ -110,6 +110,12 @@ impl<'a> Lexer<'a> {
             .push(Token::new(token_type, value, self.line, column));
     }
 
+    /// Splits the source into tokens, ending with an `EOF` token.
+    ///
+    /// # Errors
+    ///
+    /// Returns every diagnostic found, such as an unterminated string or an
+    /// unknown escape, if there were any.
     pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<Diagnostic>> {
         for line_text in self.source.split('\n') {
             self.line_text = line_text;
@@ -150,7 +156,7 @@ impl<'a> Lexer<'a> {
         if self.errors.is_empty() {
             self.tokens.push(Token::new(
                 TokenType::EOF,
-                "".to_owned(),
+                String::new(),
                 self.line - 1,
                 self.column(),
             ));
@@ -454,7 +460,12 @@ const z = 1e10
             Token::new(TokenType::Float, "1e10".to_owned(), 4, 11),
             Token::new(TokenType::Float, "1.0".to_owned(), 5, 1),
             Token::new(TokenType::String, "hello world".to_owned(), 6, 1),
-            Token::new(TokenType::String, "\u{7}\05á\u{01F600}®".to_owned(), 7, 1),
+            Token::new(
+                TokenType::String,
+                "\u{7}\u{0}5á\u{01F600}®".to_owned(),
+                7,
+                1,
+            ),
             Token::new(TokenType::Char, "a".to_owned(), 8, 1),
             Token::new(TokenType::Char, "≈".to_owned(), 9, 1),
             Token::new(TokenType::Equal, "=".to_owned(), 10, 1),
@@ -464,7 +475,7 @@ const z = 1e10
             Token::new(TokenType::Rbrace, "}".to_owned(), 13, 2),
             Token::new(TokenType::Lparen, "(".to_owned(), 14, 1),
             Token::new(TokenType::Rparen, ")".to_owned(), 14, 2),
-            Token::new(TokenType::EOF, "".to_owned(), 15, 1),
+            Token::new(TokenType::EOF, String::new(), 15, 1),
         ];
         let mut lexer = Lexer::new(source);
         let result = lexer.tokenize();
@@ -517,7 +528,7 @@ const z = 1e10
             Token::new(TokenType::Float, "1e5".to_owned(), 1, 1),
             Token::new(TokenType::Float, "2e+5".to_owned(), 2, 1),
             Token::new(TokenType::Float, "3E-5".to_owned(), 3, 1),
-            Token::new(TokenType::EOF, "".to_owned(), 3, 5),
+            Token::new(TokenType::EOF, String::new(), 3, 5),
         ];
         let mut lexer = Lexer::new(source);
         assert_eq!(lexer.tokenize(), Ok(&expected_output));

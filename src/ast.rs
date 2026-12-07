@@ -19,18 +19,17 @@ use std::fmt;
 
 use crate::token::Token;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Program<'a> {
     pub pragmas: Vec<Pragma<'a>>,
     pub declarations: Vec<Declaration<'a>>,
 }
 
-impl<'a> Program<'a> {
+impl Program<'_> {
+    /// An empty program.
+    #[must_use]
     pub fn new() -> Self {
-        Program {
-            pragmas: Vec::new(),
-            declarations: Vec::new(),
-        }
+        Self::default()
     }
 }
 
@@ -41,6 +40,7 @@ pub struct Pragma<'a> {
 }
 
 impl<'a> Pragma<'a> {
+    #[must_use]
     pub fn new(name: &'a Token, arguments: Vec<&'a Token>) -> Self {
         Pragma { name, arguments }
     }
@@ -221,6 +221,7 @@ pub struct Decorator<'a> {
 }
 
 impl<'a> Decorator<'a> {
+    #[must_use]
     pub fn new(name: &'a Token, arguments: Vec<&'a Token>) -> Self {
         Decorator { name, arguments }
     }

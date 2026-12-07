@@ -133,10 +133,13 @@ Lexer half fixed the same way. The lexer keeps the current line's graphemes and 
 ** DONE 27. Repo hygiene
 ~.DS_Store~ was committed. It's now in ~.gitignore~ and untracked with ~git rm --cached~.
 
-** TODO 28. Clippy warnings
-There were 31, mostly needless ~return~ statements and ~if let Err(_)~ where ~.is_err()~ would do. The ~peek~ / ~next~ refactor cleared all but two:
-- ~Program~ should have a ~Default~ impl.
-- With ~--all-targets~, the lexer test string ~"\a\05…"~ triggers "octal-looking escape in a literal".
+** DONE 28. Clippy warnings
+There were 31, mostly needless ~return~ statements and ~if let Err(_)~ where ~.is_err()~ would do. The ~peek~ / ~next~ refactor cleared all but two. With ~-W clippy::pedantic --all-targets~ there were 27 by the time of the fix. All are fixed:
+- ~Program~ derives ~Default~, and the lexer test string uses ~\u{0}5~ in place of the octal-looking ~\05~.
+- ~TokenType~ is ~Copy~, so ~check~, ~consume~, and ~check_or_error~ take it by value without a warning.
+- ~#[must_use]~ on the constructors, and ~# Errors~ sections on ~Lexer::tokenize~ and ~Parser::parse~.
+- The test helper ~ok()~ allows ~clippy::unnecessary_wraps~, since building the ~Ok~ it's compared against is its purpose.
+- The rest were small rewrites: field init shorthand, ~String::new()~, ~is_empty()~, and so on.
 
 * Found after the first review
 ** TODO 29. Closers right before ~)~ ~,~ ~.~ or ~}~ are taken for infix
