@@ -34,8 +34,8 @@ The bounds check was ~self.column < graphemes.len()~ where it should have been ~
 ** DONE 8. The generic-argument loop used ~&&~ where it needed ~||~
 ~tok != Operator && value != ">"~ stopped at any operator, so ~Foo<*T>~ and ~Foo<[Int; 3]>~ ended immediately and the operator got consumed as if it were the ~>~. Fixed by replacing the loop with ~self.list(">", Self::type_declaration)~.
 
-** TODO 9. ~todo!("component")~ is reachable from user input
-[[file:src/parser.rs::372][src/parser.rs:372]]. ~entity Foo { x: Int }~ panics, which also kills the REPL. It should return a parse error until components are implemented.
+** DONE 9. ~todo!("component")~ is reachable from user input
+~entity Foo { x: Int }~ panicked, which also killed the REPL. Components are now parsed: generics with the ~T: A + B~ shorthand, a ~where~ clause, and fields with defaults, including ~= onInit~. Enums are split off as item 35.
 
 ** DONE 10. The infix/assignment rewind was broken
 When it saw ~=~, ~operators()~ rewound ~current~ to the right-hand side instead of the ~=~, so ~assignment()~ never saw it. The ~suffix~ logic (the closing half of enclosing operators like ~|x|~ and ~a[i]~) also guessed closers from the next token, which failed on ~a + b - -c~ and on ~|a|~ at the end of a statement.
@@ -162,3 +162,6 @@ Systems need the same once they're parsed. Externs are for FFI and don't have ge
 
 ** TODO 34. Check that onInit systems set every ~= onInit~ field
 Not a bug yet, since nothing checks types. Once something does, a component's ~= onInit~ fields must be covered by its ~@onInit~ systems together: each field set by exactly one of them, on every path through it. None setting a field is an error. Two setting the same field should be a warning or an error. Not decided.
+
+** TODO 35. Enums aren't parsed
+~enum E { A, B(Int) }~ fails with "expected decorator or declaration": ~Enum~ starts a declaration in ~at_declaration_start()~, but ~declaration()~ has no case for it. It needs the same generics and ~where~ clause as components (~generic_item()~ and ~where_clause()~ can be shared), then variants: plain, tuple and struct (~VariantDeclaration~).
