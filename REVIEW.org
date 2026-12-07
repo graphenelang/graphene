@@ -45,6 +45,8 @@ Fixed together with item 6: ~unary()~ / ~operators()~ were replaced by ~operator
 Notes for the secondary parser:
 - It pairs openers with closers using the declared operators; the primary parser only marks closers.
 - A merged run can hold several operators, e.g. ~|a[i]|~ ends in the closer run ~]|~, so runs must be split using the declared operators.
+- That includes infix runs, which can start with a closer (item 30).
+- Closers can be several tokens (~@closer(|>)~), so a run can be ambiguous: ~]|~ is two closers in ~|a[i]|~, but one if ~]|~ is declared. Suggested rule: the innermost open operator takes the longest of its own closers that the run starts with.
 - A closer with no matching opener (~a- b~) parses, and must be rejected there.
 
 ** DONE 11. Operators couldn't be declared as functions if they were longer than one grapheme
@@ -135,3 +137,28 @@ Lexer half fixed the same way. The lexer keeps the current line's graphemes and 
 There were 31, mostly needless ~return~ statements and ~if let Err(_)~ where ~.is_err()~ would do. The ~peek~ / ~next~ refactor cleared all but two:
 - ~Program~ should have a ~Default~ impl.
 - With ~--all-targets~, the lexer test string ~"\a\05…"~ triggers "octal-looking escape in a literal".
+
+* Found after the first review
+** TODO 29. Closers right before ~)~ ~,~ ~.~ or ~}~ are taken for infix
+~operator_chain()~ decides roles from whitespace only, so a closer with no space after it touches both sides and becomes infix. ~g(a[i])~, ~(a[i])~, ~g(|a|, b)~, ~a[i]}~ and ~a[i].x~ all fail with "expected expression". A run followed by something that can't start an operand should be a closer, whatever the spacing. (~a[i].x~ also needs item 31.) The tests only have closers followed by a space or the end of a line, so they don't catch this.
+
+** TODO 30. A closer can be merged into an infix run
+~a[i]+1~ parses as ~a~ ~[~ ~i~ ~]+~ ~1~, with ~]+~ as one infix operator. The secondary parser has to split infix runs as well as closer runs, and expect a closer at the start of one.
+
+** TODO 31. No field access or call on an enclosed operand
+~a[i].x~ and ~a[i](x)~ can't be represented: ~call()~ only handles ~.~ and ~(~ after a primary expression, and the flat chain has nowhere to put them after a closer. Either add a chain item for them, which the secondary parser applies, or require ~(a[i]).x~. Needs a decision; a chain item is suggested, since ~a[i].x~ is common.
+
+** TODO 32. ~@closer~ arguments aren't checked
+Decorator arguments are kept as raw tokens, so ~@closer(| >)~ parses although the tokens don't touch. Whatever reads the decorator should reject that, and any token that can't be part of an operator (parentheses, braces, ~,~ ~.~ ~:~ ~@~, a lone ~=~).
+
+** TODO 33. Functions can't have generics
+~function()~ goes straight from the name to ~(~ and always sets ~generics~ to an empty list, so ~fn max<T>(a: T, b: T)~ fails with "expected (". It needs:
+- A generic parameter list after the name, with the ~T: A + B~ shorthand. ~generic_item()~ from item 9 can be shared.
+- A ~where~ clause after the return type, stored in ~requirements~.
+- A rule for operator names: touching operators merge, so ~fn +<T>(…)~ reads ~+<~ as the name. A space (~fn + <T>(…)~) avoids it.
+- ~synchronize()~ must not take a ~fn~ inside a failed ~where~ clause for a new declaration.
+
+Systems need the same once they're parsed. Externs are for FFI and don't have generics.
+
+** TODO 34. Check that onInit systems set every ~= onInit~ field
+Not a bug yet, since nothing checks types. Once something does, a component's ~= onInit~ fields must be covered by its ~@onInit~ systems together: each field set by exactly one of them, on every path through it. None setting a field is an error. Two setting the same field should be a warning or an error. Not decided.

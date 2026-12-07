@@ -57,6 +57,8 @@ pub enum Declaration<'a> {
         name: &'a Token,
         generics: Vec<Generic<'a>>,
         parameters: Vec<(&'a Token, Type<'a>)>,
+        /// The `where` clause.
+        requirements: Vec<Requirement<'a>>,
         body: Vec<Expression<'a>>,
     },
     Function {
@@ -65,7 +67,16 @@ pub enum Declaration<'a> {
         generics: Vec<Generic<'a>>,
         parameters: Vec<(&'a Token, Type<'a>)>,
         return_type: Type<'a>,
+        /// The `where` clause.
+        requirements: Vec<Requirement<'a>>,
         body: Vec<Expression<'a>>,
+    },
+    /// A named group of requirements.
+    Constraint {
+        decorators: Vec<Decorator<'a>>,
+        name: &'a Token,
+        generics: Vec<Generic<'a>>,
+        requirements: Vec<Requirement<'a>>,
     },
     Extern {
         name: &'a Token,
@@ -106,7 +117,36 @@ fn write_tokens(f: &mut fmt::Formatter, tokens: &[Token]) -> fmt::Result {
 #[derive(Debug, Clone)]
 pub struct Generic<'a> {
     pub name: &'a Token,
-    pub constraints: Vec<Type<'a>>,
+    /// `T: A + B<S>`, which is short for `where A<T>, B<T, S>`. The arguments
+    /// here are as written, without the leading `T`.
+    pub constraints: Vec<Constraint<'a>>,
+}
+
+/// A use of a named constraint, e.g. `Scale<T, S>`.
+#[derive(Debug, Clone)]
+pub struct Constraint<'a> {
+    pub name: &'a Token,
+    pub arguments: Vec<Type<'a>>,
+}
+
+/// Something generic code needs from its type parameters. Listed in a `where`
+/// clause or a `constraint` declaration.
+#[derive(Debug, Clone)]
+pub enum Requirement<'a> {
+    /// A function that must exist, e.g. `fn <(T, T) -> Bool`.
+    Function {
+        decorators: Vec<Decorator<'a>>,
+        name: FunctionName<'a>,
+        parameters: Vec<Type<'a>>,
+        return_type: Type<'a>,
+    },
+    /// A field that must exist, e.g. `T.x: Int`.
+    Field {
+        generic: &'a Token,
+        field: &'a Token,
+        field_type: Type<'a>,
+    },
+    Constraint(Constraint<'a>),
 }
 
 #[derive(Debug, Clone)]
@@ -126,11 +166,17 @@ pub enum EntityDeclaration<'a> {
     },
     Component {
         name: &'a Token,
-        // TODO: generics
+        generics: Vec<Generic<'a>>,
+        /// The `where` clause. Code that mentions the component can rely on
+        /// these, and on its generics' constraints, without listing them.
+        requirements: Vec<Requirement<'a>>,
         field_declarations: Vec<FieldDeclaration<'a>>,
     },
     Enum {
         name: &'a Token,
+        generics: Vec<Generic<'a>>,
+        /// The `where` clause, implied in the same way as a component's.
+        requirements: Vec<Requirement<'a>>,
         variants: Vec<VariantDeclaration<'a>>,
     },
 }
@@ -143,9 +189,22 @@ pub struct ComponentInitializer<'a> {
 
 #[derive(Debug, Clone)]
 pub struct FieldDeclaration<'a> {
-    pub is_noinit: bool,
     pub name: &'a Token,
     pub field_type: Type<'a>,
+    /// What the field gets when an initializer leaves it out. Without one,
+    /// every initializer must set it.
+    pub default: Option<FieldDefault<'a>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum FieldDefault<'a> {
+    /// `x: Int = 0`. An initializer may still set the field.
+    Value(Expression<'a>),
+    /// `handle: OsHandle = onInit`. The component's onInit systems set the
+    /// field, and initializers can't. `onInit` isn't a keyword, since it's
+    /// also the decorator that marks those systems; it only means this
+    /// right after a field's `=`.
+    OnInit,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +266,13 @@ pub enum Expression<'a> {
         else_ifs: Vec<ElseIf<'a>>,
         else_body: Option<Vec<Expression<'a>>>,
     },
+    /// `where Ordered<T> { ... } else where ... { ... } else { ... }`: runs
+    /// the first branch whose requirements hold, chosen at instantiation.
+    /// Each branch is checked with its requirements added.
+    Specialize {
+        branches: Vec<SpecializeBranch<'a>>,
+        else_body: Option<Vec<Expression<'a>>>,
+    },
     Assignment {
         lhs: Box<Expression<'a>>,
         rhs: Box<Expression<'a>>,
@@ -241,6 +307,13 @@ pub enum Expression<'a> {
 #[derive(Debug, Clone)]
 pub struct ElseIf<'a> {
     pub condition: Expression<'a>,
+    pub body: Vec<Expression<'a>>,
+}
+
+/// One `where` or `else where` branch of a `Specialize`.
+#[derive(Debug, Clone)]
+pub struct SpecializeBranch<'a> {
+    pub requirements: Vec<Requirement<'a>>,
     pub body: Vec<Expression<'a>>,
 }
 

@@ -236,7 +236,6 @@ impl<'a> Lexer<'a> {
         let token_type = match name.as_str() {
             "const" => TokenType::Const,
             "entity" => TokenType::Entity,
-            "noinit" => TokenType::NoInit,
             "enum" => TokenType::Enum,
             "system" => TokenType::System,
             "fn" => TokenType::Fn,
@@ -247,6 +246,8 @@ impl<'a> Lexer<'a> {
             "in" => TokenType::In,
             "break" => TokenType::Break,
             "continue" => TokenType::Continue,
+            "constraint" => TokenType::Constraint,
+            "where" => TokenType::Where,
             "while" => TokenType::While,
             "match" => TokenType::Match,
             "if" => TokenType::If,
