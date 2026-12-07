@@ -224,7 +224,8 @@ impl<'a> Parser<'a> {
             | TokenType::Enum
             | TokenType::System
             | TokenType::Decorator
-            | TokenType::Macro => true,
+            | TokenType::Macro
+            | TokenType::Constraint => true,
             TokenType::Const | TokenType::Dyn | TokenType::Mut => self
                 .peek_next()
                 .is_some_and(|next| next.token_type == TokenType::Entity),
@@ -410,6 +411,22 @@ impl<'a> Parser<'a> {
             TokenType::Fn => {
                 self.next();
                 self.function(decorators)
+            }
+            // Stopgap until these are parsed (REVIEW item 16).
+            TokenType::Enum
+            | TokenType::System
+            | TokenType::Extern
+            | TokenType::Macro
+            | TokenType::Decorator
+            | TokenType::Constraint => {
+                self.error(format!(
+                    "{} declarations aren't supported yet",
+                    current_token.value
+                ));
+                // Past the keyword, or recovery would stop at it again when
+                // decorators came first.
+                self.next();
+                Err(())
             }
             _ => {
                 self.error("expected decorator or declaration");
@@ -1191,8 +1208,23 @@ mod tests {
         assert_eq!(errors("+ - x"), one(1, "expected pragma or declaration"));
         assert_eq!(
             errors("enum E { A, B }\nfn f() { 1 }"),
-            one(1, "expected decorator or declaration")
+            one(1, "enum declarations aren't supported yet")
         );
+        // Also in a body, and after decorators.
+        assert_eq!(
+            errors("fn f() { system s() { 1 } }\nfn g() { 1 }"),
+            one(1, "system declarations aren't supported yet")
+        );
+        assert_eq!(
+            errors("@cfg(windows) extern f()\nfn g() { 1 }"),
+            one(1, "extern declarations aren't supported yet")
+        );
+        for keyword in ["macro", "decorator", "constraint"] {
+            assert_eq!(
+                errors(&format!("{keyword} m {{ }}\nfn g() {{ 1 }}")),
+                one(1, &format!("{keyword} declarations aren't supported yet"))
+            );
+        }
         // At the end of input.
         assert_eq!(errors("fn f() { a +"), one(1, "expected expression"));
         assert_eq!(

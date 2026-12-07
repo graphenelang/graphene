@@ -69,8 +69,8 @@ Every bad escape had the same problem. After ~escape()~ failed, ~character()~ / 
 ** DONE 15. ~dyn~ missing inside function bodies
 ~expression()~ sent ~Const~ / ~Mut~ to ~declaration()~ but not ~Dyn~, so ~dyn entity e = { … }~ failed inside a function. Fixed, with a regression test (~entity_storage_types_in_function_bodies~).
 
-** TODO 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
-~expression()~ sends them to ~declaration()~, which has no case for them and says "expected decorator or declaration".
+** DONE 16. Misleading message for ~extern~ / ~enum~ / ~system~ / ~macro~
+~expression()~ sends them to ~declaration()~, which had no case for them and said "expected decorator or declaration". As a stopgap until they're parsed, ~declaration()~ now says e.g. "enum declarations aren't supported yet" for ~enum~, ~system~, ~extern~, ~macro~, ~decorator~ and ~constraint~. ~constraint~ also starts a top-level item for error recovery now. The keyword is consumed after the error; otherwise, with decorators before it, recovery stopped at the same keyword and reported it twice.
 
 ** DONE 17. Error cascades
 After an error the top-level loop skipped one token and tried again, so one mistake turned into 3–4 "expected decorator or declaration" errors. Now ~synchronize()~ skips to the next token that can start a top-level item, outside any braces opened by the failed item, so the rest of a body (and any declarations nested in it) is skipped too. ~consume()~ and the other error sites no longer skip a token themselves, so a declaration right where the error is isn't lost (~fn f()~ followed by ~fn g() { … }~).
