@@ -1,0 +1,3 @@
+entity Inventory {
+    counts: {Item Int},
+}

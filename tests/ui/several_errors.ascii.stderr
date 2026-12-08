@@ -1,0 +1,23 @@
+error[E0002]: invalid assignment target
+ --> several_errors.gr:1:10
+  |
+1 | fn f() { 1 = 2 }
+  |          ^ - assignment here
+  |          |
+  |          can't assign to this
+  |
+  = note: only a variable (`x`), a dereference (`*p`), or a field (`a.b`) can be assigned to
+
+error: expected `:`, found `)`
+ --> several_errors.gr:2:7
+  |
+2 | fn g(a) { a }
+  |       ^ expected `:`
+
+error: expected pragma name, found number `1`
+ --> several_errors.gr:4:3
+  |
+4 | @@1
+  |   ^ expected pragma name
+
+error: aborting due to 3 previous errors

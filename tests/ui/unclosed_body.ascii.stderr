@@ -1,0 +1,12 @@
+error[E0001]: unclosed delimiter
+ --> unclosed_body.gr:5:25
+  |
+1 | fn area(width: Int, height: Int) -> Int {
+  |                                         - unclosed `{`
+  :
+4 | fn perimeter(width: Int, height: Int) -> Int {
+  |                                              - unclosed `{`
+5 |     2 * (width + height)
+  |                         ^ expected `}`
+
+error: aborting due to 1 previous error

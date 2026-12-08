@@ -15,8 +15,17 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+//! The syntax tree the parser builds.
+//!
+//! Every node knows the span of source it came from, so later passes can
+//! point at it. The large enums are split rustc-style into a struct holding
+//! the span and a `…Kind` enum holding the rest. A node the source leaves
+//! implicit, such as an omitted return type, has an empty span where it would
+//! have been written.
+
 use std::fmt;
 
+use crate::source::Span;
 use crate::token::Token;
 
 #[derive(Debug, Clone, Default)]
@@ -37,17 +46,31 @@ impl Program<'_> {
 pub struct Pragma<'a> {
     pub name: &'a Token,
     pub arguments: Vec<&'a Token>,
+    /// From the `@@` through the arguments.
+    pub span: Span,
 }
 
 impl<'a> Pragma<'a> {
     #[must_use]
-    pub fn new(name: &'a Token, arguments: Vec<&'a Token>) -> Self {
-        Pragma { name, arguments }
+    pub fn new(name: &'a Token, arguments: Vec<&'a Token>, span: Span) -> Self {
+        Pragma {
+            name,
+            arguments,
+            span,
+        }
     }
 }
 
+/// A declaration: of an entity or component, a function, and so on. Its span
+/// covers any decorators before it.
 #[derive(Debug, Clone)]
-pub enum Declaration<'a> {
+pub struct Declaration<'a> {
+    pub kind: DeclarationKind<'a>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum DeclarationKind<'a> {
     Entity {
         decorators: Vec<Decorator<'a>>,
         entity: EntityDeclaration<'a>,
@@ -101,6 +124,17 @@ pub enum FunctionName<'a> {
     Operator(&'a [Token]),
 }
 
+impl FunctionName<'_> {
+    /// Where the name is written.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            FunctionName::Name(token) => token.span,
+            FunctionName::Operator(tokens) => tokens_span(tokens),
+        }
+    }
+}
+
 impl fmt::Display for FunctionName<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -114,12 +148,22 @@ fn write_tokens(f: &mut fmt::Formatter, tokens: &[Token]) -> fmt::Result {
     tokens.iter().try_for_each(|t| f.write_str(&t.value))
 }
 
+/// The span from the first of `tokens` to the last. Operators always have at
+/// least one token; an empty list gives an empty span at 0.
+fn tokens_span(tokens: &[Token]) -> Span {
+    match (tokens.first(), tokens.last()) {
+        (Some(first), Some(last)) => first.span.to(last.span),
+        _ => Span::default(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Generic<'a> {
     pub name: &'a Token,
     /// `T: A + B<S>`, which is short for `where A<T>, B<T, S>`. The arguments
     /// here are as written, without the leading `T`.
     pub constraints: Vec<Constraint<'a>>,
+    pub span: Span,
 }
 
 /// A use of a named constraint, e.g. `Scale<T, S>`.
@@ -127,12 +171,19 @@ pub struct Generic<'a> {
 pub struct Constraint<'a> {
     pub name: &'a Token,
     pub arguments: Vec<Type<'a>>,
+    pub span: Span,
 }
 
 /// Something generic code needs from its type parameters. Listed in a `where`
 /// clause or a `constraint` declaration.
 #[derive(Debug, Clone)]
-pub enum Requirement<'a> {
+pub struct Requirement<'a> {
+    pub kind: RequirementKind<'a>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum RequirementKind<'a> {
     /// A function that must exist, e.g. `fn <(T, T) -> Bool`.
     Function {
         decorators: Vec<Decorator<'a>>,
@@ -185,6 +236,7 @@ pub enum EntityDeclaration<'a> {
 pub struct ComponentInitializer<'a> {
     pub component: Type<'a>,
     pub fields: Vec<(Option<&'a Token>, Expression<'a>)>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -194,12 +246,14 @@ pub struct FieldDeclaration<'a> {
     /// What the field gets when an initializer leaves it out. Without one,
     /// every initializer must set it.
     pub default: Option<FieldDefault<'a>>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub enum FieldDefault<'a> {
-    /// `x: Int = 0`. An initializer may still set the field.
-    Value(Expression<'a>),
+    /// `x: Int = 0`. An initializer may still set the field. Boxed, since an
+    /// expression is much larger than `OnInit`.
+    Value(Box<Expression<'a>>),
     /// `handle: OsHandle = onInit`. The component's onInit systems set the
     /// field, and initializers can't. `onInit` isn't a keyword, since it's
     /// also the decorator that marks those systems; it only means this
@@ -218,17 +272,29 @@ pub enum VariantDeclaration<'a> {
 pub struct Decorator<'a> {
     pub name: &'a Token,
     pub arguments: Vec<&'a Token>,
+    /// From the `@` through the arguments.
+    pub span: Span,
 }
 
 impl<'a> Decorator<'a> {
     #[must_use]
-    pub fn new(name: &'a Token, arguments: Vec<&'a Token>) -> Self {
-        Decorator { name, arguments }
+    pub fn new(name: &'a Token, arguments: Vec<&'a Token>, span: Span) -> Self {
+        Decorator {
+            name,
+            arguments,
+            span,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
-pub enum Type<'a> {
+pub struct Type<'a> {
+    pub kind: TypeKind<'a>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeKind<'a> {
     Tuple(Vec<Type<'a>>),
     Array(Box<Type<'a>>, &'a Token), // Token is the size of the array
     Slice(Box<Type<'a>>),
@@ -240,7 +306,13 @@ pub enum Type<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub enum Expression<'a> {
+pub struct Expression<'a> {
+    pub kind: ExpressionKind<'a>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExpressionKind<'a> {
     Declaration(Declaration<'a>),
     Drop(Box<Expression<'a>>),
     Add(Box<Expression<'a>>, ComponentInitializer<'a>),
@@ -309,6 +381,7 @@ pub enum Expression<'a> {
 pub struct ElseIf<'a> {
     pub condition: Expression<'a>,
     pub body: Vec<Expression<'a>>,
+    pub span: Span,
 }
 
 /// One `where` or `else where` branch of a `Specialize`.
@@ -316,6 +389,7 @@ pub struct ElseIf<'a> {
 pub struct SpecializeBranch<'a> {
     pub requirements: Vec<Requirement<'a>>,
     pub body: Vec<Expression<'a>>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +420,14 @@ pub struct Operator<'a> {
     pub role: OperatorRole,
 }
 
+impl Operator<'_> {
+    /// Where the operator is written.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        tokens_span(self.tokens)
+    }
+}
+
 impl fmt::Display for Operator<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write_tokens(f, self.tokens)
@@ -356,10 +438,17 @@ impl fmt::Display for Operator<'_> {
 pub struct MatchArm<'a> {
     pub pattern: Pattern<'a>,
     pub body: Vec<Expression<'a>>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
-pub enum Pattern<'a> {
+pub struct Pattern<'a> {
+    pub kind: PatternKind<'a>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatternKind<'a> {
     Wildcard,
     Literal(&'a Token),
     Binding {

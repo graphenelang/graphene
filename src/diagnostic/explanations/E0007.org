@@ -1,0 +1,31 @@
+#+TITLE: E0007: invalid Unicode escape
+
+A ~\u~ escape did not name a character.
+
+~\u~ (or ~\U~) must be followed by exactly 4 or 6 hexadecimal digits. The digits are a Unicode code point, and it must be a Unicode scalar value. That means it must be in one of these ranges:
+
+- ~0000~ to ~D7FF~;
+- ~E000~ to ~10FFFF~.
+
+The range between, ~D800~ to ~DFFF~, holds surrogates. UTF-16 uses them in pairs to encode characters above ~FFFF~, and they are not characters on their own.
+
+Erroneous examples:
+
+#+begin_src graphene
+fn f() {
+    a = '\u41'
+    b = '\uD800'
+    c = '\U110000'
+}
+#+end_src
+
+~\u41~ has only 2 digits, ~\uD800~ is a surrogate, and ~\U110000~ is above ~10FFFF~. Fixed:
+
+#+begin_src graphene
+fn f() {
+    a = 'A'
+    b = '\U01F600'
+}
+#+end_src
+
+To write a character above ~FFFF~, use its code point directly with 6 digits, not a surrogate pair.

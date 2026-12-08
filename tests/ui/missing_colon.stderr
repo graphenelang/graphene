@@ -1,0 +1,7 @@
+error: expected `:`, found `)`
+  ┌─ missing_colon.gr:1:7
+  │
+1 │ fn f(a) {
+  │       ━ expected `:`
+
+error: aborting due to 1 previous error

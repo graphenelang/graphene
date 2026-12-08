@@ -1,0 +1,9 @@
+error[E0007]: `\u` needs 4 or 6 hex digits, found 2
+  ┌─ unicode_escape_length.gr:2:10
+  │
+2 │     a = '\u41'
+  │          ━━━━ in this escape
+  │
+  = help: pad the code point with leading zeros, as in `\u0041`
+
+error: aborting due to 1 previous error

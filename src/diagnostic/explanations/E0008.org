@@ -1,0 +1,31 @@
+#+TITLE: E0008: malformed number
+
+A number literal was not well formed.
+
+A number is digits, optionally followed by a fractional part (~.~ then digits), and then optionally an exponent (~e~ or ~E~, an optional ~+~ or ~-~, then digits). Underscores may separate digits: ~1_000_000~.
+
+Each part must have at least one digit, and there can be only one of each.
+
+Erroneous examples:
+
+#+begin_src graphene
+fn f() {
+    a = 1.2.3
+    b = 4.
+    c = 5e1e2
+    d = 6e
+}
+#+end_src
+
+Fixed:
+
+#+begin_src graphene
+fn f() {
+    a = 1.23
+    b = 4.0
+    c = 5e12
+    d = 6e0
+}
+#+end_src
+
+To call a method or read a field on a whole number, such as ~4.abs~, write it as ~(4).abs~, since ~4.~ starts a fractional part.

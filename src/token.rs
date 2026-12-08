@@ -15,6 +15,8 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use crate::source::Span;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
     At,
@@ -62,19 +64,21 @@ pub enum TokenType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub token_type: TokenType,
+    /// The token's meaning: a name or keyword as written, or a literal's value
+    /// with its escapes applied.
     pub value: String,
-    pub line: usize,
-    pub column: usize,
+    /// Where the token is, covering all of its text (e.g. a string literal's
+    /// quotes). Empty for EOF.
+    pub span: Span,
 }
 
 impl Token {
     #[must_use]
-    pub fn new(token_type: TokenType, value: String, line: usize, column: usize) -> Self {
+    pub fn new(token_type: TokenType, value: String, span: Span) -> Self {
         Token {
             token_type,
             value,
-            line,
-            column,
+            span,
         }
     }
 }

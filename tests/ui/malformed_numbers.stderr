@@ -1,0 +1,26 @@
+error[E0008]: a number can't have two fractional parts
+  ┌─ malformed_numbers.gr:2:12
+  │
+2 │     a = 1.2.3
+  │         ┬──━ unexpected `.`
+  │         └─ in this number
+
+error[E0008]: expected a digit after `.`
+  ┌─ malformed_numbers.gr:3:10
+  │
+3 │     b = 4.
+  │         ┬━ a fractional part needs a digit
+  │         └─ in this number
+help: add a zero
+  │
+3 │     b = 4.0
+  │           +
+
+error[E0008]: a number can't have two exponents
+  ┌─ malformed_numbers.gr:4:12
+  │
+4 │     c = 5e1e2
+  │         ┬──━ second exponent
+  │         └─ in this number
+
+error: aborting due to 3 previous errors

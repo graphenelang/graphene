@@ -1,0 +1,9 @@
+error: expected `)`, found identifier `y`
+  ┌─ unclosed_parenthesis.gr:3:5
+  │
+2 │     x = (a + b
+  │         ─ to close this `(`
+3 │     y = 2
+  │     ━ expected `)`
+
+error: aborting due to 1 previous error

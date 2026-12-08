@@ -1,0 +1,21 @@
+#+TITLE: E0004: `=` used as a function name
+
+A function was declared with the name ~=~.
+
+A lone ~=~ always means assignment, so it can't be declared as an operator. Operators that contain ~=~ along with other symbols are ordinary operators and can be declared, such as ~==~, ~<=~, and ~+=~.
+
+Erroneous example:
+
+#+begin_src graphene
+fn = (a: Int, b: Int) -> Bool {
+    a - b
+}
+#+end_src
+
+Give the operator another name:
+
+#+begin_src graphene
+fn == (a: Int, b: Int) -> Bool {
+    a - b
+}
+#+end_src

@@ -1,0 +1,10 @@
+error: expected `:` or `}`, found identifier `Int`
+  ┌─ map_type.gr:2:19
+  │
+2 │     counts: {Item Int},
+  │             ┬     ━━━ expected `:` or `}`
+  │             └─ in this map or set type
+  │
+  = note: `{K}` is a set of `K`, and `{K: V}` maps `K` to `V`
+
+error: aborting due to 1 previous error

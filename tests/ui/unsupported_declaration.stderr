@@ -1,0 +1,9 @@
+error: enum declarations aren't supported yet
+  ┌─ unsupported_declaration.gr:1:1
+  │
+1 │ enum Direction { North, South }
+  │ ━━━━ not supported yet
+  │
+  = note: the parser doesn't handle this kind of declaration yet
+
+error: aborting due to 1 previous error

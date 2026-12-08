@@ -1,0 +1,10 @@
+error[E0005]: unterminated string literal
+  ┌─ unterminated_string.gr:2:15
+  │
+2 │     s = "hello
+  │         ┬     ━ expected `"`
+  │         └─ string starts here
+  │
+  = note: literals can't span lines; use `\n` for a line break
+
+error: aborting due to 1 previous error

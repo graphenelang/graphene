@@ -1,0 +1,10 @@
+error[E0002]: invalid assignment target
+  ┌─ invalid_assignment_target.gr:2:5
+  │
+2 │     1 + 2 = 3
+  │     ┳━━━━ ─ assignment here
+  │     ┗━ can't assign to this
+  │
+  = note: only a variable (`x`), a dereference (`*p`), or a field (`a.b`) can be assigned to
+
+error: aborting due to 1 previous error

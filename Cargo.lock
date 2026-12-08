@@ -162,6 +162,8 @@ dependencies = [
 name = "graphene"
 version = "0.1.0"
 dependencies = [
+ "anstream",
+ "anstyle",
  "clap",
  "rustyline",
  "unicode-normalization",

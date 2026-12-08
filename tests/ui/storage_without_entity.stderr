@@ -1,0 +1,8 @@
+error: expected `entity`, found identifier `player`
+  ┌─ storage_without_entity.gr:1:7
+  │
+1 │ const player = { Position(x: 0, y: 0) }
+  │ ┬──── ━━━━━━ expected `entity`
+  │ └─ `const` only applies to entities
+
+error: aborting due to 1 previous error

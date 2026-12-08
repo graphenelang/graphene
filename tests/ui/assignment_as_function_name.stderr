@@ -1,0 +1,9 @@
+error[E0004]: `=` can't be declared as a function
+  ┌─ assignment_as_function_name.gr:1:4
+  │
+1 │ fn = (a: Int, b: Int) -> Bool {
+  │    ━ a lone `=` is assignment
+  │
+  = help: operators that contain `=`, such as `==` or `+=`, can be declared
+
+error: aborting due to 1 previous error

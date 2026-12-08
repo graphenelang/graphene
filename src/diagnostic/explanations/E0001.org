@@ -1,0 +1,22 @@
+#+TITLE: E0001: unclosed delimiter
+
+A delimiter was opened, but the file ended before it was closed.
+
+Delimiters come in pairs: ~(~ and ~)~, ~{~ and ~}~, ~[~ and ~]~, and ~<~ and ~>~ around generics. Every opener needs its closer, and pairs must nest.
+
+Erroneous example:
+
+#+begin_src graphene
+fn area(width: Int, height: Int) -> Int {
+    width * height
+#+end_src
+
+The body's ~{~ is never closed. Add the closer where the delimited part ends:
+
+#+begin_src graphene
+fn area(width: Int, height: Int) -> Int {
+    width * height
+}
+#+end_src
+
+The error points at the end of the file, where the parser gave up, and at the opener. The missing closer often belongs much earlier than the end of the file. Look for the first place where the code inside stops making sense.
