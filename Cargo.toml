@@ -5,6 +5,8 @@ edition = "2024"
 license = "LGPL-3.0-or-later"
 
 [dependencies]
+anstream = "0.6"
+anstyle = "1"
 clap = { version = "4.5.35", features = ["derive"] }
 rustyline = "15.0.0"
 unicode-normalization = "0.1.24"

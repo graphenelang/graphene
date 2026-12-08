@@ -1,0 +1,21 @@
+error[E0006]: unknown escape sequence `\q`
+  ┌─ invalid_escape.gr:2:13
+  │
+2 │     s = "tab\qhere"
+  │             ━━ unknown escape
+  │
+  = help: the escapes are `\a` `\b` `\f` `\n` `\r` `\t` `\v` `\\` `\"` `\'` `\0`, and `\u` with 4 or 6 hex digits
+help: to write a backslash, double it
+  │
+2 │     s = "tab\\qhere"
+  │             ~~
+
+error[E0007]: `\uD800` is not a valid Unicode character
+  ┌─ invalid_escape.gr:3:10
+  │
+3 │     c = '\uD800'
+  │          ━━━━━━ not a Unicode scalar value
+  │
+  = note: a code point must be 0 to D7FF or E000 to 10FFFF (hex)
+
+error: aborting due to 2 previous errors

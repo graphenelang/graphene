@@ -19,16 +19,18 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     ast::{
-        ComponentInitializer, Constraint, Declaration, Decorator, EntityDeclaration, Expression,
-        FieldDeclaration, FieldDefault, FunctionName, Generic, Operator, OperatorItem,
-        OperatorRole, Pragma, Program, Requirement, StorageType, Type,
+        ComponentInitializer, Constraint, Declaration, DeclarationKind, Decorator,
+        EntityDeclaration, Expression, ExpressionKind, FieldDeclaration, FieldDefault,
+        FunctionName, Generic, Operator, OperatorItem, OperatorRole, Pragma, Program, Requirement,
+        RequirementKind, StorageType, Type, TypeKind,
     },
-    diagnostic::Diagnostic,
+    diagnostic::{Diagnostic, codes},
+    source::{SourceFile, Span},
     token::{Token, TokenType},
 };
 
 /// True if `token` is punctuation or an operator, as opposed to a name,
-/// keyword or literal. Symbol tokens are always one grapheme wide.
+/// keyword or literal.
 fn is_symbol(token: &Token) -> bool {
     matches!(
         token.token_type,
@@ -45,10 +47,9 @@ fn is_symbol(token: &Token) -> bool {
     )
 }
 
-/// True if the single-grapheme token `b` starts right after `a` with nothing
-/// between them.
+/// True if `b` starts right after `a` with nothing between them.
 fn touching(a: &Token, b: &Token) -> bool {
-    a.line == b.line && b.column == a.column + 1
+    a.span.end == b.span.start
 }
 
 fn is_space(grapheme: &str) -> bool {
@@ -65,19 +66,19 @@ enum Trailing {
 pub struct Parser<'a> {
     /// Always ends with an EOF token, which `current` never moves past.
     tokens: &'a [Token],
-    lines: Vec<&'a str>,
+    /// The file the tokens came from, for the spacing around operators.
+    file: &'a SourceFile,
     current: usize,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> Parser<'a> {
-    /// A parser over `tokens`, which were lexed from `source`. The source is
-    /// kept to show lines in diagnostics.
+    /// A parser over `tokens`, which were lexed from `file`.
     #[must_use]
-    pub fn new(source: &'a str, tokens: &'a [Token]) -> Self {
+    pub fn new(file: &'a SourceFile, tokens: &'a [Token]) -> Self {
         Parser {
             tokens,
-            lines: source.split('\n').collect(),
+            file,
             current: 0,
             errors: Vec::new(),
         }
@@ -112,6 +113,24 @@ impl<'a> Parser<'a> {
         &self.tokens[self.current]
     }
 
+    /// The span from the token at index `start` through the last token
+    /// consumed. Empty at that token if nothing has been consumed since.
+    fn span_from(&self, start: usize) -> Span {
+        let first = self.tokens[start].span;
+        match self.current.checked_sub(1) {
+            Some(last) if last >= start => first.to(self.tokens[last].span),
+            _ => Span::empty_at(first.start),
+        }
+    }
+
+    /// An empty span just after the last token consumed, where something the
+    /// source left out would have gone.
+    fn gap_here(&self) -> Span {
+        self.current.checked_sub(1).map_or(Span::default(), |last| {
+            self.tokens[last].span.shrink_to_end()
+        })
+    }
+
     /// True if the current token has type `token_type`.
     fn check(&self, token_type: TokenType) -> bool {
         self.peek().is_some_and(|t| t.token_type == token_type)
@@ -130,10 +149,8 @@ impl<'a> Parser<'a> {
             .is_some_and(|t| is_symbol(t) && t.value == value)
     }
 
-    /// True if the current and next tokens are the single-grapheme symbols
-    /// `first` and `second` with nothing between them, e.g. `->` or `@@`.
-    /// Symbol tokens are always one grapheme wide, so touching means the second
-    /// starts on the same line one column after the first.
+    /// True if the current and next tokens are the symbols `first` and
+    /// `second` with nothing between them, e.g. `->` or `@@`.
     fn is_joined(&self, first: &str, second: &str) -> bool {
         let (Some(a), Some(b)) = (self.peek(), self.peek_next()) else {
             return false;
@@ -143,44 +160,140 @@ impl<'a> Parser<'a> {
 
     // ---- error helpers ----
 
-    /// Records an error at the current token.
-    fn error(&mut self, message: impl Into<String>) {
-        let token = self.current_token();
-        self.errors.push(Diagnostic::new(
-            message,
-            self.lines[token.line - 1],
-            token.line,
-            token.column,
-        ));
+    /// Records `diagnostic`.
+    fn emit(&mut self, diagnostic: Diagnostic) {
+        self.errors.push(diagnostic);
     }
 
-    /// Like `peek`, but records `message` and fails at end of input.
-    fn peek_or_error(&mut self, message: &str) -> Result<&'a Token, ()> {
-        self.peek().ok_or_else(|| self.error(message))
+    /// How `token` reads in a message, e.g. "`)`", "identifier `x`", or
+    /// "end of file".
+    fn describe(&self, token: &Token) -> String {
+        let text = self.file.slice(token.span).unwrap_or(&token.value);
+        match token.token_type {
+            TokenType::EOF => "end of file".to_owned(),
+            TokenType::Name => format!("identifier `{text}`"),
+            TokenType::String => format!("string literal `{text}`"),
+            TokenType::Char => format!("character literal `{text}`"),
+            TokenType::Integer | TokenType::Float => format!("number `{text}`"),
+            _ if is_symbol(token) => format!("`{text}`"),
+            _ => format!("keyword `{text}`"),
+        }
+    }
+
+    /// Where an error at the current token should point. At the end of the
+    /// file, that's just after the last token, not on whatever blank lines
+    /// follow it.
+    fn error_span(&self) -> Span {
+        let token = self.current_token();
+        if token.token_type == TokenType::EOF {
+            self.tokens
+                .len()
+                .checked_sub(2)
+                .map_or(token.span, |last| self.tokens[last].span.shrink_to_end())
+        } else {
+            token.span
+        }
+    }
+
+    /// "{expected}, found …" at the current token, labeled with `expected`.
+    /// `expected` reads like "expected `:`".
+    fn expected_error(&self, expected: &str) -> Diagnostic {
+        let found = self.describe(self.current_token());
+        Diagnostic::error(format!("{expected}, found {found}")).primary(self.error_span(), expected)
+    }
+
+    /// Records `expected_error(expected)`.
+    fn expected(&mut self, expected: &str) {
+        self.emit(self.expected_error(expected));
+    }
+
+    /// Records that the file ended inside `opener`, which `closer` closes.
+    /// Every other delimiter left open is labeled too, since the missing
+    /// closer often belongs to an outer one.
+    fn unclosed(&mut self, opener: &Token, closer: &str) {
+        let diagnostic = Diagnostic::error("unclosed delimiter")
+            .code(codes::UNCLOSED_DELIMITER)
+            .primary(self.error_span(), format!("expected `{closer}`"))
+            .secondary(opener.span, format!("unclosed `{}`", opener.value));
+        let diagnostic = self
+            .unclosed_openers()
+            .into_iter()
+            .filter(|other| other.span != opener.span)
+            .fold(diagnostic, |diagnostic, other| {
+                diagnostic.secondary(other.span, format!("unclosed `{}`", other.value))
+            });
+        self.emit(diagnostic);
+    }
+
+    /// Every `(`, `[`, and `{` in the file that's never closed, outermost
+    /// first. A closer closes the nearest opener of its own kind.
+    fn unclosed_openers(&self) -> Vec<&'a Token> {
+        let closer_of = |opener: &str| match opener {
+            "(" => Some(")"),
+            "[" => Some("]"),
+            "{" => Some("}"),
+            _ => None,
+        };
+        self.tokens
+            .iter()
+            .filter(|token| is_symbol(token))
+            .fold(Vec::new(), |mut open, token| {
+                if closer_of(&token.value).is_some() {
+                    open.push(token);
+                } else if let Some(index) = open
+                    .iter()
+                    .rposition(|opener| closer_of(&opener.value) == Some(token.value.as_str()))
+                {
+                    open.truncate(index);
+                }
+                open
+            })
+    }
+
+    /// Consumes `closer`, the match for `opener`. Otherwise records an error
+    /// pointing at both, and fails.
+    fn close(&mut self, opener: &'a Token, closer: &str) -> Result<&'a Token, ()> {
+        if self.check_symbol(closer) {
+            return self.next().ok_or(());
+        }
+        if self.peek().is_none() {
+            self.unclosed(opener, closer);
+        } else {
+            let diagnostic = self
+                .expected_error(&format!("expected `{closer}`"))
+                .secondary(opener.span, format!("to close this `{}`", opener.value));
+            self.emit(diagnostic);
+        }
+        Err(())
+    }
+
+    /// Like `peek`, but records `expected` and fails at end of input.
+    fn peek_or_error(&mut self, expected: &str) -> Result<&'a Token, ()> {
+        self.peek().ok_or_else(|| self.expected(expected))
     }
 
     /// Like `consume`, but leaves the token in place. For openers that `list`
     /// consumes itself.
-    fn check_or_error(&mut self, expected: TokenType, message: &str) -> Result<&'a Token, ()> {
+    fn check_or_error(&mut self, token_type: TokenType, expected: &str) -> Result<&'a Token, ()> {
         match self.peek() {
-            Some(token) if token.token_type == expected => Ok(token),
+            Some(token) if token.token_type == token_type => Ok(token),
             _ => {
-                self.error(message);
+                self.expected(expected);
                 Err(())
             }
         }
     }
 
-    /// Consumes the current token if it has type `expected`. Otherwise records
-    /// `message` and fails.
-    fn consume(&mut self, expected: TokenType, message: &str) -> Result<&'a Token, ()> {
+    /// Consumes the current token if it has type `token_type`. Otherwise
+    /// records `expected` and fails.
+    fn consume(&mut self, token_type: TokenType, expected: &str) -> Result<&'a Token, ()> {
         match self.peek() {
-            Some(token) if token.token_type == expected => {
+            Some(token) if token.token_type == token_type => {
                 self.next();
                 Ok(token)
             }
             _ => {
-                self.error(message);
+                self.expected(expected);
                 Err(())
             }
         }
@@ -230,41 +343,48 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// True if the current token is a comma. The separator for most `list`s.
-    fn at_comma(&self) -> bool {
-        self.check(TokenType::Comma)
-    }
-
-    /// Parses `open item sep item sep ... close`, where `close` is a symbol
-    /// such as `")"`, `"]"` or `">"`. `is_separator` is true when the current
-    /// token is a separator, and `trailing` says whether one may come right
-    /// before `close`. The caller must have checked that the current token is
-    /// the opening symbol.
+    /// Parses `open item sep item sep ... close`, where `close` and
+    /// `separator` are symbols such as `")"` and `","`. `trailing` says
+    /// whether a separator may come right before `close`. The caller must have
+    /// checked that the current token is the opening symbol.
     fn list<T>(
         &mut self,
         close: &str,
-        is_separator: impl Fn(&Self) -> bool,
+        separator: &str,
         trailing: Trailing,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
     ) -> Result<Vec<T>, ()> {
+        let opener = self.current_token();
         self.next(); // consume the opening symbol
 
         let mut items = Vec::new();
         while !self.check_symbol(close) {
-            self.peek_or_error(&format!("expected closing {close}"))?;
+            if self.peek().is_none() {
+                self.unclosed(opener, close);
+                return Err(());
+            }
             items.push(item(self)?);
 
-            if is_separator(self) {
+            if self.check_symbol(separator) {
                 let is_last = self
                     .peek_next()
                     .is_some_and(|t| is_symbol(t) && t.value == close);
                 if is_last && trailing == Trailing::Forbidden {
-                    self.error(format!("trailing separator not allowed before {close}"));
+                    let span = self.current_token().span;
+                    self.emit(
+                        Diagnostic::error(format!("trailing `{separator}` before `{close}`"))
+                            .primary(span, "not allowed here")
+                            .note("this list can't end with a separator")
+                            .suggest(format!("remove the `{separator}`"), span, ""),
+                    );
                     return Err(());
                 }
                 self.next(); // consume the separator
+            } else if self.peek().is_none() {
+                self.unclosed(opener, close);
+                return Err(());
             } else if !self.check_symbol(close) {
-                self.error(format!("expected separator or {close}"));
+                self.missing_separator(opener, separator, close);
                 return Err(());
             }
         }
@@ -272,17 +392,37 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    /// Records that a list item was followed by neither its separator nor the
+    /// list's closer. If what follows usually comes after the list, such as
+    /// the `{` of a body, suggests closing the list.
+    fn missing_separator(&mut self, opener: &Token, separator: &str, close: &str) {
+        let mut diagnostic = self
+            .expected_error(&format!("expected `{separator}` or `{close}`"))
+            .secondary(opener.span, "list starts here");
+        let found = self.current_token();
+        let gap = Span::new(self.gap_here().start, found.span.start);
+        let on_next_line = self.file.slice(gap).is_some_and(|text| text.contains('\n'));
+        if found.token_type == TokenType::Lbrace || on_next_line {
+            diagnostic = diagnostic.suggest(
+                format!("close the list with `{close}`"),
+                self.gap_here(),
+                close,
+            );
+        }
+        self.emit(diagnostic);
+    }
+
     /// Parses `item sep item sep ... item`, with at least one item and no
     /// opening or closing symbol. Stops after the first item that isn't
-    /// followed by a separator, so whatever ends the list is left for the
+    /// followed by `separator`, so whatever ends the list is left for the
     /// caller. A trailing separator is an error from `item`.
     fn separated<T>(
         &mut self,
-        is_separator: impl Fn(&Self) -> bool,
+        separator: &str,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
     ) -> Result<Vec<T>, ()> {
         let mut items = vec![item(self)?];
-        while is_separator(self) {
+        while self.check_symbol(separator) {
             self.next(); // consume the separator
             items.push(item(self)?);
         }
@@ -301,7 +441,7 @@ impl<'a> Parser<'a> {
         let program = self.program();
 
         if self.peek().is_some() {
-            self.error("expected end of file");
+            self.expected("expected end of file");
         }
 
         if self.errors.is_empty() {
@@ -316,13 +456,19 @@ impl<'a> Parser<'a> {
         while let Some(token) = self.peek() {
             let start = self.current;
             let result = match token.token_type {
+                TokenType::Rbrace | TokenType::Rparen => {
+                    self.emit(
+                        Diagnostic::error(format!("unexpected closing `{}`", token.value))
+                            .primary(token.span, "nothing here to close")
+                            .help("check that every opening delimiter before this is closed once"),
+                    );
+                    Err(())
+                }
                 TokenType::Operator => {
-                    self.error("expected pragma or declaration");
+                    self.expected("expected pragma or declaration");
                     Err(())
                 }
                 TokenType::At if self.is_joined("@", "@") => {
-                    self.next();
-                    self.next(); // consume "@@"
                     self.pragma().map(|pragma| program.pragmas.push(pragma))
                 }
                 _ => self
@@ -337,16 +483,32 @@ impl<'a> Parser<'a> {
         program
     }
 
+    /// `@@name(arguments)`. The caller must have checked for the `@@`.
     fn pragma(&mut self) -> Result<Pragma<'a>, ()> {
+        let start = self.current;
+        self.next();
+        self.next(); // consume "@@"
         let name = self.consume(TokenType::Name, "expected pragma name")?;
         let arguments = self.raw_arguments()?;
-        Ok(Pragma::new(name, arguments))
+        Ok(Pragma::new(name, arguments, self.span_from(start)))
     }
 
+    /// `@name(arguments)`. The caller must have checked for the `@`.
     fn decorator(&mut self) -> Result<Decorator<'a>, ()> {
+        let start = self.current;
+        self.next(); // consume the @
         let name = self.consume(TokenType::Name, "expected decorator name")?;
         let arguments = self.raw_arguments()?;
-        Ok(Decorator::new(name, arguments))
+        Ok(Decorator::new(name, arguments, self.span_from(start)))
+    }
+
+    /// Any decorators at the current token.
+    fn decorators(&mut self) -> Result<Vec<Decorator<'a>>, ()> {
+        let mut decorators = Vec::new();
+        while self.check(TokenType::At) {
+            decorators.push(self.decorator()?);
+        }
+        Ok(decorators)
     }
 
     /// An optional parenthesised argument list for a pragma or decorator,
@@ -356,11 +518,15 @@ impl<'a> Parser<'a> {
         if !self.check(TokenType::Lparen) {
             return Ok(arguments);
         }
+        let opener = self.current_token();
         self.next(); // consume the opening parenthesis
 
         let mut open_parens = 0;
         loop {
-            let token = self.peek_or_error("expected closing parenthesis")?;
+            let Some(token) = self.peek() else {
+                self.unclosed(opener, ")");
+                return Err(());
+            };
             match token.token_type {
                 TokenType::Lparen => open_parens += 1,
                 TokenType::Rparen if open_parens == 0 => break,
@@ -376,11 +542,16 @@ impl<'a> Parser<'a> {
     }
 
     fn declaration(&mut self) -> Result<Declaration<'a>, ()> {
-        let mut decorators = Vec::new();
-        while self.check(TokenType::At) {
-            self.next();
-            decorators.push(self.decorator()?);
-        }
+        let start = self.current;
+        let kind = self.declaration_kind()?;
+        Ok(Declaration {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn declaration_kind(&mut self) -> Result<DeclarationKind<'a>, ()> {
+        let decorators = self.decorators()?;
 
         let current_token = self.current_token();
         match current_token.token_type {
@@ -392,10 +563,11 @@ impl<'a> Parser<'a> {
                 };
                 self.next();
                 if !self.check(TokenType::Entity) {
-                    self.error(format!(
-                        "expected \"entity\" folowing \"{}\"",
-                        current_token.value
-                    ));
+                    let diagnostic = self.expected_error("expected `entity`").secondary(
+                        current_token.span,
+                        format!("`{}` only applies to entities", current_token.value),
+                    );
+                    self.emit(diagnostic);
                     return Err(());
                 }
                 self.next(); // consume "entity"
@@ -404,12 +576,12 @@ impl<'a> Parser<'a> {
                 if let EntityDeclaration::Entity { storage_type, .. } = &mut entity {
                     *storage_type = storage;
                 }
-                Ok(Declaration::Entity { decorators, entity })
+                Ok(DeclarationKind::Entity { decorators, entity })
             }
             TokenType::Entity => {
                 self.next();
                 let entity = self.entity_or_component()?;
-                Ok(Declaration::Entity { decorators, entity })
+                Ok(DeclarationKind::Entity { decorators, entity })
             }
             TokenType::Fn => {
                 self.next();
@@ -422,17 +594,21 @@ impl<'a> Parser<'a> {
             | TokenType::Macro
             | TokenType::Decorator
             | TokenType::Constraint => {
-                self.error(format!(
-                    "{} declarations aren't supported yet",
-                    current_token.value
-                ));
+                self.emit(
+                    Diagnostic::error(format!(
+                        "{} declarations aren't supported yet",
+                        current_token.value
+                    ))
+                    .primary(current_token.span, "not supported yet")
+                    .note("the parser doesn't handle this kind of declaration yet"),
+                );
                 // Past the keyword, or recovery would stop at it again when
                 // decorators came first.
                 self.next();
                 Err(())
             }
             _ => {
-                self.error("expected decorator or declaration");
+                self.expected("expected decorator or declaration");
                 Err(())
             }
         }
@@ -447,14 +623,17 @@ impl<'a> Parser<'a> {
             self.next();
             self.entity(name)
         } else {
-            self.error("expected {, <, or =");
+            let diagnostic = self
+                .expected_error("expected `{`, `<`, or `=`")
+                .help("a component's fields go in `{ … }`; an entity takes `= { … }`");
+            self.emit(diagnostic);
             Err(())
         }
     }
 
     fn component(&mut self, name: &'a Token) -> Result<EntityDeclaration<'a>, ()> {
         let generics = if self.check_op("<") {
-            self.list(">", Self::at_comma, Trailing::Allowed, Self::generic_item)?
+            self.list(">", ",", Trailing::Allowed, Self::generic_item)?
         } else {
             Vec::new()
         };
@@ -465,12 +644,13 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        self.check_or_error(TokenType::Lbrace, "expected {")?;
+        self.check_or_error(TokenType::Lbrace, "expected `{`")?;
 
-        let field_declarations = self.list("}", Self::at_comma, Trailing::Allowed, |p| {
+        let field_declarations = self.list("}", ",", Trailing::Allowed, |p| {
+            let start = p.current;
             let name = p.consume(TokenType::Name, "expected field name")?;
 
-            p.consume(TokenType::Colon, "expected ':'")?;
+            p.consume(TokenType::Colon, "expected `:`")?;
 
             let field_type = p.type_declaration()?;
 
@@ -488,7 +668,7 @@ impl<'a> Parser<'a> {
                     p.next();
                     Some(FieldDefault::OnInit)
                 } else {
-                    Some(FieldDefault::Value(p.expression()?))
+                    Some(FieldDefault::Value(Box::new(p.expression()?)))
                 }
             } else {
                 None
@@ -498,6 +678,7 @@ impl<'a> Parser<'a> {
                 name,
                 field_type,
                 default,
+                span: p.span_from(start),
             })
         })?;
 
@@ -512,18 +693,39 @@ impl<'a> Parser<'a> {
     fn where_clause(&mut self) -> Result<Vec<Requirement<'a>>, ()> {
         self.next();
 
-        self.separated(Self::at_comma, Self::requirement)
+        self.separated(",", Self::requirement)
     }
 
     fn requirement(&mut self) -> Result<Requirement<'a>, ()> {
-        let mut decorators = Vec::new();
-        while self.check(TokenType::At) {
-            self.next();
-            decorators.push(self.decorator()?);
-        }
+        let start = self.current;
+        let kind = self.requirement_kind()?;
+        Ok(Requirement {
+            kind,
+            span: self.span_from(start),
+        })
+    }
 
-        if !decorators.is_empty() && !self.check(TokenType::Fn) {
-            self.error("decorators are invalid on non function constraints");
+    fn requirement_kind(&mut self) -> Result<RequirementKind<'a>, ()> {
+        let decorators = self.decorators()?;
+
+        if let (Some(first), Some(last)) = (decorators.first(), decorators.last())
+            && !self.check(TokenType::Fn)
+        {
+            let requirement = self.current_token();
+            self.emit(
+                Diagnostic::error("decorators on a requirement that isn't a function")
+                    .code(codes::DECORATED_NON_FUNCTION_REQUIREMENT)
+                    .primary(
+                        first.span.to(last.span),
+                        "decorators apply only to functions",
+                    )
+                    .secondary(requirement.span, "this requirement isn't a function")
+                    .suggest(
+                        "remove the decorators",
+                        Span::new(first.span.start, requirement.span.start),
+                        "",
+                    ),
+            );
             return Err(());
         }
 
@@ -531,35 +733,15 @@ impl<'a> Parser<'a> {
             match token.token_type {
                 TokenType::Fn => {
                     self.next();
-                    let token = self.peek_or_error("expected function name")?;
-                    let run = self.operator_run();
-                    let name = if token.token_type == TokenType::Name {
-                        self.next();
-                        FunctionName::Name(token)
-                    } else if run > 0 {
-                        FunctionName::Operator(self.next_operator(run, OperatorRole::Prefix).tokens)
-                    } else {
-                        self.error("expected function name");
-                        return Err(());
-                    };
+                    let name = self.function_name()?;
 
                     self.check_or_error(TokenType::Lparen, "expected parameter list")?;
-                    let parameters = self.list(
-                        ")",
-                        Self::at_comma,
-                        Trailing::Allowed,
-                        Self::type_declaration,
-                    )?;
+                    let parameters =
+                        self.list(")", ",", Trailing::Allowed, Self::type_declaration)?;
 
-                    let return_type = if self.is_joined("-", ">") {
-                        self.next();
-                        self.next(); // consume the ->
-                        self.type_declaration()?
-                    } else {
-                        Type::Tuple(Vec::new())
-                    };
+                    let return_type = self.return_type()?;
 
-                    return Ok(Requirement::Function {
+                    return Ok(RequirementKind::Function {
                         name,
                         decorators,
                         parameters,
@@ -574,67 +756,107 @@ impl<'a> Parser<'a> {
                         self.next();
 
                         let field = self.consume(TokenType::Name, "expected field name")?;
-                        self.consume(TokenType::Colon, "expected :")?;
+                        self.consume(TokenType::Colon, "expected `:`")?;
                         let field_type = self.type_declaration()?;
-                        return Ok(Requirement::Field {
+                        return Ok(RequirementKind::Field {
                             generic: token,
                             field,
                             field_type,
                         });
                     }
 
-                    return Ok(Requirement::Constraint(self.constraint()?));
+                    return Ok(RequirementKind::Constraint(self.constraint()?));
                 }
                 _ => {
-                    self.error("expected fn or name");
+                    self.expected("expected `fn` or a name");
                     return Err(());
                 }
             }
         }
 
-        self.error("expected requirement");
+        self.expected("expected requirement");
         Err(())
     }
 
+    /// A function's name: an identifier, or a run of operator symbols.
+    fn function_name(&mut self) -> Result<FunctionName<'a>, ()> {
+        let token = self.peek_or_error("expected function name")?;
+        if token.token_type == TokenType::Name {
+            self.next();
+            return Ok(FunctionName::Name(token));
+        }
+        let run = self.operator_run();
+        if run > 0 {
+            return Ok(FunctionName::Operator(
+                self.next_operator(run, OperatorRole::Prefix).tokens,
+            ));
+        }
+        if token.token_type == TokenType::Equal {
+            // `operator_run` gives 0 for a lone `=`, since it's assignment.
+            self.emit(
+                Diagnostic::error("`=` can't be declared as a function")
+                    .code(codes::ASSIGNMENT_AS_OPERATOR_NAME)
+                    .primary(token.span, "a lone `=` is assignment")
+                    .help("operators that contain `=`, such as `==` or `+=`, can be declared"),
+            );
+        } else {
+            self.expected("expected function name");
+        }
+        Err(())
+    }
+
+    /// `-> Type`, or `()` with an empty span if there's no arrow.
+    fn return_type(&mut self) -> Result<Type<'a>, ()> {
+        if self.is_joined("-", ">") {
+            self.next();
+            self.next(); // consume the ->
+            self.type_declaration()
+        } else {
+            Ok(Type {
+                kind: TypeKind::Tuple(Vec::new()),
+                span: self.gap_here(),
+            })
+        }
+    }
+
     fn generic_item(&mut self) -> Result<Generic<'a>, ()> {
+        let start = self.current;
         let name = self.consume(TokenType::Name, "expected name for generic")?;
 
         let constraints = if self.check(TokenType::Colon) {
             self.next();
-            self.separated(|p| p.check_op("+"), Self::constraint)?
+            self.separated("+", Self::constraint)?
         } else {
             Vec::new()
         };
 
-        Ok(Generic { name, constraints })
+        Ok(Generic {
+            name,
+            constraints,
+            span: self.span_from(start),
+        })
     }
+
     fn constraint(&mut self) -> Result<Constraint<'a>, ()> {
-        let name = self.consume(TokenType::Name, "expected constraiint name")?;
+        let start = self.current;
+        let name = self.consume(TokenType::Name, "expected constraint name")?;
 
         let arguments = if self.check_op("<") {
-            self.list(
-                ">",
-                Self::at_comma,
-                Trailing::Allowed,
-                Self::type_declaration,
-            )?
+            self.list(">", ",", Trailing::Allowed, Self::type_declaration)?
         } else {
             Vec::new()
         };
 
-        Ok(Constraint { name, arguments })
+        Ok(Constraint {
+            name,
+            arguments,
+            span: self.span_from(start),
+        })
     }
 
     fn entity(&mut self, name: &'a Token) -> Result<EntityDeclaration<'a>, ()> {
-        self.peek_or_error("expected entity value")?;
-        self.consume(TokenType::Lbrace, "expected {")?;
-
-        let mut component_initializers = Vec::new();
-        while !self.check(TokenType::Rbrace) {
-            self.peek_or_error("expected closing brace")?;
-            component_initializers.push(self.component_initializer()?);
-        }
-        self.next(); // consume the closing brace
+        let opener = self.consume(TokenType::Lbrace, "expected `{`")?;
+        let component_initializers = self.braced(opener, Self::component_initializer)?;
 
         Ok(EntityDeclaration::Entity {
             storage_type: StorageType::Immut,
@@ -643,31 +865,63 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Items up to the `}` that closes `opener`, which has been consumed. The
+    /// `}` is consumed too.
+    fn braced<T>(
+        &mut self,
+        opener: &'a Token,
+        mut item: impl FnMut(&mut Self) -> Result<T, ()>,
+    ) -> Result<Vec<T>, ()> {
+        let mut items = Vec::new();
+        while !self.check(TokenType::Rbrace) {
+            if self.peek().is_none() {
+                self.unclosed(opener, "}");
+                return Err(());
+            }
+            items.push(item(self)?);
+        }
+        self.next(); // consume the closing brace
+        Ok(items)
+    }
+
     fn component_initializer(&mut self) -> Result<ComponentInitializer<'a>, ()> {
-        self.peek_or_error("expected component initializer")?;
+        let start = self.current;
         let component = self.type_declaration()?;
 
         let mut fields = Vec::new();
         if self.check(TokenType::Lparen) {
-            fields = self.list(")", Self::at_comma, Trailing::Allowed, |p| {
+            fields = self.list(")", ",", Trailing::Allowed, |p| {
                 let mut field_name = None;
                 if p.check(TokenType::Name) {
                     field_name = p.next(); // consume the field name
-                    p.consume(TokenType::Colon, "expected :")?;
+                    p.consume(TokenType::Colon, "expected `:`")?;
                 }
                 Ok((field_name, p.expression()?))
             })?;
         }
 
-        Ok(ComponentInitializer { component, fields })
+        Ok(ComponentInitializer {
+            component,
+            fields,
+            span: self.span_from(start),
+        })
     }
 
     fn type_declaration(&mut self) -> Result<Type<'a>, ()> {
-        let current_token = self.peek_or_error("expected type declaration")?;
+        let start = self.current;
+        let kind = self.type_kind()?;
+        Ok(Type {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn type_kind(&mut self) -> Result<TypeKind<'a>, ()> {
+        let current_token = self.peek_or_error("expected type")?;
         match current_token.token_type {
-            TokenType::Lparen => Ok(Type::Tuple(self.list(
+            TokenType::Lparen => Ok(TypeKind::Tuple(self.list(
                 ")",
-                Self::at_comma,
+                ",",
                 Trailing::Allowed,
                 Self::type_declaration,
             )?)),
@@ -677,9 +931,16 @@ impl<'a> Parser<'a> {
                 if !self.check_op(";") {
                     if self.check_op("]") {
                         self.next();
-                        return Ok(Type::Slice(Box::new(type_decl)));
+                        return Ok(TypeKind::Slice(Box::new(type_decl)));
                     }
-                    self.error("expected ; or ]");
+                    if self.peek().is_none() {
+                        self.unclosed(current_token, "]");
+                    } else {
+                        let diagnostic = self
+                            .expected_error("expected `;` or `]`")
+                            .secondary(current_token.span, "to close this `[`");
+                        self.emit(diagnostic);
+                    }
                     return Err(());
                 }
                 self.next(); // consume the semicolon
@@ -689,115 +950,81 @@ impl<'a> Parser<'a> {
                     array_length.token_type,
                     TokenType::Integer | TokenType::Name
                 ) {
-                    self.error("expected array length");
+                    let diagnostic = self
+                        .expected_error("expected array length")
+                        .note("an array's length is a whole number or the name of a constant");
+                    self.emit(diagnostic);
                     return Err(());
                 }
                 self.next();
 
-                if !self.check_op("]") {
-                    self.error("expected ]");
-                    return Err(());
-                }
-                self.next(); // consume the closing bracket
-                Ok(Type::Array(Box::new(type_decl), array_length))
+                self.close(current_token, "]")?;
+                Ok(TypeKind::Array(Box::new(type_decl), array_length))
             }
             TokenType::Name => {
                 self.next();
                 let generics = if self.check_op("<") {
-                    self.list(
-                        ">",
-                        Self::at_comma,
-                        Trailing::Allowed,
-                        Self::type_declaration,
-                    )?
+                    self.list(">", ",", Trailing::Allowed, Self::type_declaration)?
                 } else {
                     Vec::new()
                 };
-                Ok(Type::Entity(current_token, generics))
+                Ok(TypeKind::Entity(current_token, generics))
             }
             TokenType::Operator if current_token.value == "*" => {
                 self.next(); // consume the *
-                Ok(Type::Pointer(Box::new(self.type_declaration()?)))
+                Ok(TypeKind::Pointer(Box::new(self.type_declaration()?)))
             }
             TokenType::Operator if current_token.value == "?" => {
                 self.next(); // consume the ?
-                Ok(Type::Option(Box::new(self.type_declaration()?)))
+                Ok(TypeKind::Option(Box::new(self.type_declaration()?)))
             }
             TokenType::Lbrace => {
                 self.next(); // consume the {
                 let key = self.type_declaration()?;
-                let token = self.peek_or_error("expected : or }")?;
-                match token.token_type {
-                    TokenType::Rbrace => {
-                        self.next();
-                        return Ok(Type::Set(Box::new(key)));
-                    }
-                    TokenType::Colon => {
-                        self.next(); // consume the :
-                    }
-                    _ => {
-                        self.error("expected : or }");
-                        return Err(());
-                    }
-                }
-
-                self.peek_or_error("expected value type")?;
-                let value = self.type_declaration()?;
-                if !self.check(TokenType::Rbrace) {
-                    self.error("expected closing }");
+                if self.check(TokenType::Colon) {
+                    self.next(); // consume the :
+                } else if self.check(TokenType::Rbrace) {
+                    self.next();
+                    return Ok(TypeKind::Set(Box::new(key)));
+                } else if self.peek().is_none() {
+                    self.unclosed(current_token, "}");
+                    return Err(());
+                } else {
+                    let diagnostic = self
+                        .expected_error("expected `:` or `}`")
+                        .secondary(current_token.span, "in this map or set type")
+                        .note("`{K}` is a set of `K`, and `{K: V}` maps `K` to `V`");
+                    self.emit(diagnostic);
                     return Err(());
                 }
-                self.next(); // consume the closing }
-                Ok(Type::Map(Box::new(key), Box::new(value)))
+
+                let value = self.type_declaration()?;
+                self.close(current_token, "}")?;
+                Ok(TypeKind::Map(Box::new(key), Box::new(value)))
             }
             _ => {
-                self.error("expected type declaration");
+                self.expected("expected type");
                 Err(())
             }
         }
     }
 
-    fn function(&mut self, decorators: Vec<Decorator<'a>>) -> Result<Declaration<'a>, ()> {
-        let token = self.peek_or_error("expected function name")?;
-        let run = self.operator_run();
-        let name = if token.token_type == TokenType::Name {
-            self.next();
-            FunctionName::Name(token)
-        } else if run > 0 {
-            FunctionName::Operator(self.next_operator(run, OperatorRole::Prefix).tokens)
-        } else {
-            self.error("expected function name");
-            return Err(());
-        };
+    fn function(&mut self, decorators: Vec<Decorator<'a>>) -> Result<DeclarationKind<'a>, ()> {
+        let name = self.function_name()?;
 
-        if !self.check(TokenType::Lparen) {
-            self.error("expected (");
-            return Err(());
-        }
-        let parameters = self.list(")", Self::at_comma, Trailing::Allowed, |p| {
+        self.check_or_error(TokenType::Lparen, "expected `(`")?;
+        let parameters = self.list(")", ",", Trailing::Allowed, |p| {
             let name = p.consume(TokenType::Name, "expected parameter name")?;
-            p.consume(TokenType::Colon, "expected :")?;
+            p.consume(TokenType::Colon, "expected `:`")?;
             Ok((name, p.type_declaration()?))
         })?;
 
-        let return_type = if self.is_joined("-", ">") {
-            self.next();
-            self.next(); // consume the ->
-            self.type_declaration()?
-        } else {
-            Type::Tuple(Vec::new())
-        };
+        let return_type = self.return_type()?;
 
-        self.consume(TokenType::Lbrace, "expected {")?;
+        let opener = self.consume(TokenType::Lbrace, "expected `{`")?;
+        let body = self.braced(opener, Self::expression)?;
 
-        let mut body = Vec::new();
-        while !self.check(TokenType::Rbrace) {
-            self.peek_or_error("expected closing }")?;
-            body.push(self.expression()?);
-        }
-        self.next(); // consume the closing }
-
-        Ok(Declaration::Function {
+        Ok(DeclarationKind::Function {
             name,
             decorators,
             generics: Vec::new(),
@@ -820,7 +1047,14 @@ impl<'a> Parser<'a> {
             | TokenType::Extern
             | TokenType::Enum
             | TokenType::System
-            | TokenType::Macro => Ok(Expression::Declaration(self.declaration()?)),
+            | TokenType::Macro => {
+                let declaration = self.declaration()?;
+                let span = declaration.span;
+                Ok(Expression {
+                    kind: ExpressionKind::Declaration(declaration),
+                    span,
+                })
+            }
             _ => self.assignment(),
         }
     }
@@ -828,22 +1062,37 @@ impl<'a> Parser<'a> {
     fn assignment(&mut self) -> Result<Expression<'a>, ()> {
         let left = self.operator_chain()?;
 
-        if !self.check(TokenType::Equal) {
+        let Some(equals) = self.peek().filter(|t| t.token_type == TokenType::Equal) else {
             return Ok(left);
-        }
+        };
         self.next(); // consume the =
 
         if matches!(
-            left,
-            Expression::Variable(..) | Expression::Dereference(..) | Expression::FieldAccess { .. }
+            left.kind,
+            ExpressionKind::Variable(..)
+                | ExpressionKind::Dereference(..)
+                | ExpressionKind::FieldAccess { .. }
         ) {
             let right = self.assignment()?;
-            Ok(Expression::Assignment {
-                lhs: Box::new(left),
-                rhs: Box::new(right),
+            let span = left.span.to(right.span);
+            Ok(Expression {
+                kind: ExpressionKind::Assignment {
+                    lhs: Box::new(left),
+                    rhs: Box::new(right),
+                },
+                span,
             })
         } else {
-            self.error("invalid assignment target");
+            self.emit(
+                Diagnostic::error("invalid assignment target")
+                    .code(codes::INVALID_ASSIGNMENT_TARGET)
+                    .primary(left.span, "can't assign to this")
+                    .secondary(equals.span, "assignment here")
+                    .note(
+                        "only a variable (`x`), a dereference (`*p`), or a field (`a.b`) \
+                         can be assigned to",
+                    ),
+            );
             Err(())
         }
     }
@@ -857,6 +1106,7 @@ impl<'a> Parser<'a> {
     ///   infix, one touching only the operand before it is a closer, and one
     ///   touching only the token after it starts the next expression.
     fn operator_chain(&mut self) -> Result<Expression<'a>, ()> {
+        let start = self.current;
         let mut items = Vec::new();
         let mut expecting_operand = true;
 
@@ -894,7 +1144,10 @@ impl<'a> Parser<'a> {
         {
             return Ok(operand);
         }
-        Ok(Expression::Operators(items))
+        Ok(Expression {
+            kind: ExpressionKind::Operators(items),
+            span: self.span_from(start),
+        })
     }
 
     /// The number of tokens in the operator starting at the current token: a
@@ -939,6 +1192,7 @@ impl<'a> Parser<'a> {
 
     /// `&x` or `*x`, which bind to the operand right after them.
     fn reference(&mut self) -> Result<Expression<'a>, ()> {
+        let start = self.current;
         let Some(operator) = self.next() else {
             unreachable!("reference() is only called on & or *");
         };
@@ -947,54 +1201,62 @@ impl<'a> Parser<'a> {
         } else {
             self.call()?
         };
-        Ok(if operator.value == "&" {
-            Expression::Reference(Box::new(operand))
+        let kind = if operator.value == "&" {
+            ExpressionKind::Reference(Box::new(operand))
         } else {
-            Expression::Dereference(Box::new(operand))
+            ExpressionKind::Dereference(Box::new(operand))
+        };
+        Ok(Expression {
+            kind,
+            span: self.span_from(start),
         })
     }
 
-    /// True if the source grapheme just before `token` is whitespace or the
-    /// start of the line.
+    /// True if the source grapheme just before `token` is whitespace (a line
+    /// break counts), or `token` starts the file.
     fn space_before(&self, token: &Token) -> bool {
-        token.column == 1
-            || self
-                .grapheme(token.line, token.column - 2)
-                .is_none_or(is_space)
+        self.file
+            .text_before(token.span.start)
+            .graphemes(true)
+            .next_back()
+            .is_none_or(is_space)
     }
 
-    /// True if the source grapheme just after the single-grapheme `token` is
-    /// whitespace or the end of the line.
+    /// True if the source grapheme just after `token` is whitespace (a line
+    /// break counts), or `token` ends the file.
     fn space_after(&self, token: &Token) -> bool {
-        self.grapheme(token.line, token.column).is_none_or(is_space)
-    }
-
-    /// The grapheme at 0-based `index` on 1-based source line `line`.
-    fn grapheme(&self, line: usize, index: usize) -> Option<&'a str> {
-        self.lines.get(line - 1)?.graphemes(true).nth(index)
+        self.file
+            .text_after(token.span.end)
+            .graphemes(true)
+            .next()
+            .is_none_or(is_space)
     }
 
     fn call(&mut self) -> Result<Expression<'a>, ()> {
+        let start = self.current;
         let mut expr = self.primary()?;
 
         loop {
-            if self.check(TokenType::Lparen) {
-                let arguments =
-                    self.list(")", Self::at_comma, Trailing::Allowed, Self::expression)?;
-                expr = Expression::Call {
+            let kind = if self.check(TokenType::Lparen) {
+                let arguments = self.list(")", ",", Trailing::Allowed, Self::expression)?;
+                ExpressionKind::Call {
                     callee: Box::new(expr),
                     arguments,
-                };
+                }
             } else if self.check(TokenType::Dot) {
                 self.next(); // consume the dot
                 let field = self.consume(TokenType::Name, "expected field name")?;
-                expr = Expression::FieldAccess {
+                ExpressionKind::FieldAccess {
                     base: Box::new(expr),
                     field,
-                };
+                }
             } else {
                 break;
-            }
+            };
+            expr = Expression {
+                kind,
+                span: self.span_from(start),
+            };
         }
 
         Ok(expr)
@@ -1002,6 +1264,10 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> Result<Expression<'a>, ()> {
         let token = self.peek_or_error("expected expression")?;
+        let leaf = |kind| Expression {
+            kind,
+            span: token.span,
+        };
         match token.token_type {
             TokenType::Integer
             | TokenType::Float
@@ -1011,20 +1277,26 @@ impl<'a> Parser<'a> {
             | TokenType::False
             | TokenType::Null => {
                 self.next();
-                Ok(Expression::Literal(token))
+                Ok(leaf(ExpressionKind::Literal(token)))
             }
             TokenType::Name => {
                 self.next();
-                Ok(Expression::Variable(token))
+                Ok(leaf(ExpressionKind::Variable(token)))
             }
             TokenType::Lparen => {
+                let start = self.current;
                 self.next(); // consume the opening parenthesis
-                let expr = self.expression()?;
-                self.consume(TokenType::Rparen, "expected closing parenthesis")?;
-                Ok(expr)
+                let inner = self.expression()?;
+                self.close(token, ")")?;
+                // The parentheses only group, so the kind is the inner
+                // expression's. The span takes them in, to match the source.
+                Ok(Expression {
+                    kind: inner.kind,
+                    span: self.span_from(start),
+                })
             }
             _ => {
-                self.error("expected expression");
+                self.expected("expected expression");
                 Err(())
             }
         }
@@ -1035,18 +1307,26 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
     use crate::lexer::Lexer;
+    use crate::source::{Location, SourceMap};
 
     /// Parses `body` as the body of a function and renders each statement
     /// compactly. Operator chains are wrapped in parentheses, with each
     /// operator's role marked as `:p` (prefix), `:i` (infix) or `:c` (closer).
     /// On failure, returns the error messages.
     fn parse_body(body: &str) -> Result<Vec<String>, Vec<String>> {
-        let source = format!("fn f() {{\n{body}\n}}");
-        let mut lexer = Lexer::new(&source);
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", format!("fn f() {{\n{body}\n}}"));
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
         let tokens = lexer.tokenize().expect("source should lex");
-        match Parser::new(&source, tokens).parse() {
-            Ok(program) => match &program.declarations[..] {
-                [Declaration::Function { body, .. }] => Ok(body.iter().map(render).collect()),
+        match Parser::new(file, tokens).parse() {
+            Ok(program) => match program.declarations.as_slice() {
+                [
+                    Declaration {
+                        kind: DeclarationKind::Function { body, .. },
+                        ..
+                    },
+                ] => Ok(body.iter().map(render).collect()),
                 other => panic!("expected one function, got {other:?}"),
             },
             Err(errors) => Err(errors.into_iter().map(|e| e.message).collect()),
@@ -1054,9 +1334,9 @@ mod tests {
     }
 
     fn render(expression: &Expression) -> String {
-        match expression {
-            Expression::Variable(token) | Expression::Literal(token) => token.value.clone(),
-            Expression::Operators(items) => {
+        match &expression.kind {
+            ExpressionKind::Variable(token) | ExpressionKind::Literal(token) => token.value.clone(),
+            ExpressionKind::Operators(items) => {
                 let items: Vec<String> = items
                     .iter()
                     .map(|item| match item {
@@ -1073,11 +1353,15 @@ mod tests {
                     .collect();
                 format!("({})", items.join(" "))
             }
-            Expression::Assignment { lhs, rhs } => format!("{} = {}", render(lhs), render(rhs)),
-            Expression::Reference(operand) => format!("&{}", render(operand)),
-            Expression::Dereference(operand) => format!("*{}", render(operand)),
-            Expression::FieldAccess { base, field } => format!("{}.{}", render(base), field.value),
-            Expression::Call { callee, arguments } => {
+            ExpressionKind::Assignment { lhs, rhs } => {
+                format!("{} = {}", render(lhs), render(rhs))
+            }
+            ExpressionKind::Reference(operand) => format!("&{}", render(operand)),
+            ExpressionKind::Dereference(operand) => format!("*{}", render(operand)),
+            ExpressionKind::FieldAccess { base, field } => {
+                format!("{}.{}", render(base), field.value)
+            }
+            ExpressionKind::Call { callee, arguments } => {
                 let arguments: Vec<String> = arguments.iter().map(render).collect();
                 format!("{}({})", render(callee), arguments.join(", "))
             }
@@ -1144,16 +1428,76 @@ mod tests {
         assert_eq!(parse_body("a.b = c"), ok(&["a.b = c"]));
     }
 
+    #[test]
+    fn nodes_span_their_source() {
+        let source = "@inline fn f(a: [Int; 3]) -> Map<K, V> {\n    x = (a + b).c(d)\n    &*y\n}\nfn g() { 1 }";
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", source);
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let program = Parser::new(file, tokens)
+            .parse()
+            .expect("source should parse");
+        let text = |span: Span| file.slice(span).expect("spans are in the file");
+
+        let [f, g] = program.declarations.as_slice() else {
+            panic!("expected two declarations");
+        };
+        assert_eq!(text(f.span), source.split("\nfn g").next().unwrap());
+        let DeclarationKind::Function {
+            decorators,
+            parameters,
+            return_type,
+            body,
+            ..
+        } = &f.kind
+        else {
+            panic!("expected a function");
+        };
+        assert_eq!(text(decorators[0].span), "@inline");
+        assert_eq!(text(parameters[0].1.span), "[Int; 3]");
+        assert_eq!(text(return_type.span), "Map<K, V>");
+
+        assert_eq!(text(body[0].span), "x = (a + b).c(d)");
+        let ExpressionKind::Assignment { rhs, .. } = &body[0].kind else {
+            panic!("expected an assignment");
+        };
+        assert_eq!(text(rhs.span), "(a + b).c(d)");
+        let ExpressionKind::Call { callee, .. } = &rhs.kind else {
+            panic!("expected a call");
+        };
+        assert_eq!(text(callee.span), "(a + b).c");
+        let ExpressionKind::FieldAccess { base, .. } = &callee.kind else {
+            panic!("expected a field access");
+        };
+        assert_eq!(text(base.span), "(a + b)");
+        assert_eq!(text(body[1].span), "&*y");
+
+        // An omitted return type sits right after the parameter list.
+        let DeclarationKind::Function { return_type, .. } = &g.kind else {
+            panic!("expected a function");
+        };
+        assert!(return_type.span.is_empty());
+        assert_eq!(
+            &source[..return_type.span.start],
+            &source[..source.len() - " { 1 }".len()]
+        );
+    }
+
     /// Parses `source` and renders the name of each top-level function.
     fn function_names(source: &str) -> Result<Vec<String>, Vec<String>> {
-        let mut lexer = Lexer::new(source);
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", source);
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
         let tokens = lexer.tokenize().expect("source should lex");
-        match Parser::new(source, tokens).parse() {
+        match Parser::new(file, tokens).parse() {
             Ok(program) => Ok(program
                 .declarations
                 .iter()
-                .map(|declaration| match declaration {
-                    Declaration::Function { name, .. } => name.to_string(),
+                .map(|declaration| match &declaration.kind {
+                    DeclarationKind::Function { name, .. } => name.to_string(),
                     other => panic!("expected a function, got {other:?}"),
                 })
                 .collect()),
@@ -1170,20 +1514,29 @@ mod tests {
         assert_eq!(function_names("fn [(a: Int, i: Int) { a }"), ok(&["["]));
         // A lone `=` is assignment, not an operator.
         let errors = function_names("fn = () { 1 }").unwrap_err();
-        assert_eq!(errors[0], "expected function name");
+        assert_eq!(errors[0], "`=` can't be declared as a function");
     }
 
     /// Parses `source`, which must fail, and returns `(line, message)` for
     /// each error.
     fn errors(source: &str) -> Vec<(usize, String)> {
-        let mut lexer = Lexer::new(source);
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", source);
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
         let tokens = lexer.tokenize().expect("source should lex");
-        Parser::new(source, tokens)
+        Parser::new(file, tokens)
             .parse()
             .expect_err("source should not parse")
             .into_iter()
-            .map(|e| (e.line_number, e.message))
+            .map(|e| (location(file, &e).line, e.message))
             .collect()
+    }
+
+    /// Where `error`'s primary label starts.
+    fn location(file: &SourceFile, error: &Diagnostic) -> Location {
+        let span = error.primary_span().expect("parser errors point somewhere");
+        file.location(span.start)
     }
 
     #[test]
@@ -1196,22 +1549,28 @@ mod tests {
             one(2, "invalid assignment target")
         );
         // Before the body, and in a nested block.
-        assert_eq!(errors("fn f(a) { a }"), one(1, "expected :"));
-        assert_eq!(errors("fn f(a {Int}) { a }"), one(1, "expected :"));
+        assert_eq!(errors("fn f(a) { a }"), one(1, "expected `:`, found `)`"));
+        assert_eq!(
+            errors("fn f(a {Int}) { a }"),
+            one(1, "expected `:`, found `{`")
+        );
         assert_eq!(
             errors("fn f(mut a: Int) { a }"),
-            one(1, "expected parameter name")
+            one(1, "expected parameter name, found keyword `mut`")
         );
         assert_eq!(
             errors("fn f() { entity e = { 1 } }\nfn g() { 1 }"),
-            one(1, "expected type declaration")
+            one(1, "expected type, found number `1`")
         );
         // At the top level.
         assert_eq!(
             errors("} } x y\nfn f() { 1 }"),
-            one(1, "expected decorator or declaration")
+            one(1, "unexpected closing `}`")
         );
-        assert_eq!(errors("+ - x"), one(1, "expected pragma or declaration"));
+        assert_eq!(
+            errors("+ - x"),
+            one(1, "expected pragma or declaration, found `+`")
+        );
         assert_eq!(
             errors("enum E { A, B }\nfn f() { 1 }"),
             one(1, "enum declarations aren't supported yet")
@@ -1232,10 +1591,13 @@ mod tests {
             );
         }
         // At the end of input.
-        assert_eq!(errors("fn f() { a +"), one(1, "expected expression"));
+        assert_eq!(
+            errors("fn f() { a +"),
+            one(1, "expected expression, found end of file")
+        );
         assert_eq!(
             errors("@inline"),
-            one(1, "expected decorator or declaration")
+            one(1, "expected decorator or declaration, found end of file")
         );
     }
 
@@ -1245,15 +1607,15 @@ mod tests {
             errors("fn f() { 1 = 2 }\nfn g(a) { a }\nfn h() { 1 }\n@@1"),
             vec![
                 (1, "invalid assignment target".to_owned()),
-                (2, "expected :".to_owned()),
-                (4, "expected pragma name".to_owned()),
+                (2, "expected `:`, found `)`".to_owned()),
+                (4, "expected pragma name, found number `1`".to_owned()),
             ]
         );
         // The token an error is on can start the next declaration.
         assert_eq!(
             errors("fn f()\nfn g() { 1 = 2 }"),
             vec![
-                (2, "expected {".to_owned()),
+                (2, "expected `{`, found keyword `fn`".to_owned()),
                 (2, "invalid assignment target".to_owned()),
             ]
         );
@@ -1263,21 +1625,21 @@ mod tests {
     fn list_separators() {
         // `<A + B>`: `+` separated, with no trailing separator.
         let parse = |source: &str, trailing| {
-            let mut lexer = Lexer::new(source);
+            let mut map = SourceMap::new();
+            let id = map.add_file("test", source);
+            let file = &map[id];
+            let mut lexer = Lexer::new(file);
             let tokens = lexer.tokenize().expect("source should lex");
-            let mut parser = Parser::new(source, tokens);
-            let result = parser.list(
-                ">",
-                |p| p.check_op("+"),
-                trailing,
-                |p| p.consume(TokenType::Name, "expected name"),
-            );
+            let mut parser = Parser::new(file, tokens);
+            let result = parser.list(">", "+", trailing, |p| {
+                p.consume(TokenType::Name, "expected name")
+            });
             match result {
                 Ok(items) => Ok(items.iter().map(|t| t.value.clone()).collect()),
                 Err(()) => Err(parser
                     .errors
                     .iter()
-                    .map(|e| format!("{}: {}", e.column, e.message))
+                    .map(|e| format!("{}: {}", location(file, e).column, e.message))
                     .collect::<Vec<_>>()),
             }
         };
@@ -1287,12 +1649,16 @@ mod tests {
             assert_eq!(parse("<>", trailing), ok(&[]));
             assert_eq!(parse("<A>", trailing), ok(&["A"]));
             assert_eq!(parse("<A + B>", trailing), ok(&["A", "B"]));
-            assert_eq!(parse("<A, B>", trailing), err("3: expected separator or >"));
+            assert_eq!(
+                parse("<A, B>", trailing),
+                err("3: expected `+` or `>`, found `,`")
+            );
+            assert_eq!(parse("<A + B", trailing), err("7: unclosed delimiter"));
         }
         assert_eq!(parse("<A + B +>", Trailing::Allowed), ok(&["A", "B"]));
         assert_eq!(
             parse("<A + B +>", Trailing::Forbidden),
-            err("8: trailing separator not allowed before >")
+            err("8: trailing `+` before `>`")
         );
     }
 
@@ -1300,13 +1666,13 @@ mod tests {
     fn separated_items() {
         // The items of `A + B`, and the token left after them.
         let parse = |source: &str| {
-            let mut lexer = Lexer::new(source);
+            let mut map = SourceMap::new();
+            let id = map.add_file("test", source);
+            let file = &map[id];
+            let mut lexer = Lexer::new(file);
             let tokens = lexer.tokenize().expect("source should lex");
-            let mut parser = Parser::new(source, tokens);
-            let result = parser.separated(
-                |p| p.check_op("+"),
-                |p| p.consume(TokenType::Name, "expected name"),
-            );
+            let mut parser = Parser::new(file, tokens);
+            let result = parser.separated("+", |p| p.consume(TokenType::Name, "expected name"));
             match result {
                 Ok(items) => {
                     let items: Vec<&str> = items.iter().map(|t| t.value.as_str()).collect();
@@ -1315,7 +1681,7 @@ mod tests {
                 Err(()) => Err(parser
                     .errors
                     .iter()
-                    .map(|e| format!("{}: {}", e.column, e.message))
+                    .map(|e| format!("{}: {}", location(file, e).column, e.message))
                     .collect::<Vec<_>>()),
             }
         };
@@ -1325,14 +1691,14 @@ mod tests {
         assert_eq!(parse("A"), ok("A", ""));
         assert_eq!(parse("A + B, U"), ok("A B", ","));
         assert_eq!(parse("A + B>"), ok("A B", ">"));
-        assert_eq!(parse("A + >"), err("5: expected name"));
-        assert_eq!(parse(">"), err("1: expected name"));
+        assert_eq!(parse("A + >"), err("5: expected name, found `>`"));
+        assert_eq!(parse(">"), err("1: expected name, found `>`"));
     }
 
     #[test]
     fn operator_errors() {
         let errors = parse_body("a +").unwrap_err();
-        assert_eq!(errors[0], "expected expression");
+        assert_eq!(errors[0], "expected expression, found `}`");
 
         let errors = parse_body("1 = 2").unwrap_err();
         assert_eq!(errors[0], "invalid assignment target");
@@ -1341,15 +1707,22 @@ mod tests {
     /// Parses `source`, which must be one component declaration, and renders
     /// each field as `name: Type` or `name: Type = default`.
     fn component_fields(source: &str) -> Result<Vec<String>, Vec<String>> {
-        let mut lexer = Lexer::new(source);
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", source);
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
         let tokens = lexer.tokenize().expect("source should lex");
-        match Parser::new(source, tokens).parse() {
+        match Parser::new(file, tokens).parse() {
             Ok(program) => match &program.declarations[..] {
                 [
-                    Declaration::Entity {
-                        entity:
-                            EntityDeclaration::Component {
-                                field_declarations, ..
+                    Declaration {
+                        kind:
+                            DeclarationKind::Entity {
+                                entity:
+                                    EntityDeclaration::Component {
+                                        field_declarations, ..
+                                    },
+                                ..
                             },
                         ..
                     },
@@ -1375,12 +1748,14 @@ mod tests {
 
     fn render_type(type_: &Type) -> String {
         let list = |items: &[Type]| items.iter().map(render_type).collect::<Vec<_>>().join(", ");
-        match type_ {
-            Type::Entity(name, arguments) if arguments.is_empty() => name.value.clone(),
-            Type::Entity(name, arguments) => format!("{}<{}>", name.value, list(arguments)),
-            Type::Array(element, length) => format!("[{}; {}]", render_type(element), length.value),
-            Type::Slice(element) => format!("[{}]", render_type(element)),
-            Type::Tuple(elements) => format!("({})", list(elements)),
+        match &type_.kind {
+            TypeKind::Entity(name, arguments) if arguments.is_empty() => name.value.clone(),
+            TypeKind::Entity(name, arguments) => format!("{}<{}>", name.value, list(arguments)),
+            TypeKind::Array(element, length) => {
+                format!("[{}; {}]", render_type(element), length.value)
+            }
+            TypeKind::Slice(element) => format!("[{}]", render_type(element)),
+            TypeKind::Tuple(elements) => format!("({})", list(elements)),
             other => format!("{other:?}"),
         }
     }
@@ -1428,20 +1803,35 @@ mod tests {
     #[test]
     fn component_field_errors() {
         let first = |source| component_fields(source).unwrap_err()[0].clone();
-        assert_eq!(first("entity C { x Int }"), "expected ':'");
+        assert_eq!(
+            first("entity C { x Int }"),
+            "expected `:`, found identifier `Int`"
+        );
         assert_eq!(
             first("entity C { x: Int y: Int }"),
-            "expected separator or }"
+            "expected `,` or `}`, found identifier `y`"
         );
-        assert_eq!(first("entity C { x: Int = }"), "expected expression");
-        assert_eq!(first("entity C { x: Int, , }"), "expected field name");
-        assert_eq!(first("entity C<T> x: Int"), "expected {");
+        assert_eq!(
+            first("entity C { x: Int = }"),
+            "expected expression, found `}`"
+        );
+        assert_eq!(
+            first("entity C { x: Int, , }"),
+            "expected field name, found `,`"
+        );
+        assert_eq!(
+            first("entity C<T> x: Int"),
+            "expected `{`, found identifier `x`"
+        );
     }
 
     /// Parses `source`, which must be one component declaration, and renders
     /// its generics' constraints and its `where` clause.
     fn component_requirements(source: &str) -> Result<Vec<String>, Vec<String>> {
-        let mut lexer = Lexer::new(source);
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", source);
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
         let tokens = lexer.tokenize().expect("source should lex");
         let render_constraint = |c: &Constraint| {
             if c.arguments.is_empty() {
@@ -1451,14 +1841,18 @@ mod tests {
                 format!("{}<{}>", c.name.value, arguments.join(", "))
             }
         };
-        match Parser::new(source, tokens).parse() {
+        match Parser::new(file, tokens).parse() {
             Ok(program) => match &program.declarations[..] {
                 [
-                    Declaration::Entity {
-                        entity:
-                            EntityDeclaration::Component {
-                                generics,
-                                requirements,
+                    Declaration {
+                        kind:
+                            DeclarationKind::Entity {
+                                entity:
+                                    EntityDeclaration::Component {
+                                        generics,
+                                        requirements,
+                                        ..
+                                    },
                                 ..
                             },
                         ..
@@ -1469,8 +1863,8 @@ mod tests {
                             g.constraints.iter().map(render_constraint).collect();
                         format!("{}: {}", g.name.value, constraints.join(" + "))
                     });
-                    let requirements = requirements.iter().map(|r| match r {
-                        Requirement::Function {
+                    let requirements = requirements.iter().map(|r| match &r.kind {
+                        RequirementKind::Function {
                             name,
                             parameters,
                             return_type,
@@ -1484,7 +1878,7 @@ mod tests {
                                 render_type(return_type)
                             )
                         }
-                        Requirement::Field {
+                        RequirementKind::Field {
                             generic,
                             field,
                             field_type,
@@ -1496,7 +1890,7 @@ mod tests {
                                 render_type(field_type)
                             )
                         }
-                        Requirement::Constraint(c) => render_constraint(c),
+                        RequirementKind::Constraint(c) => render_constraint(c),
                     });
                     Ok(generics.chain(requirements).collect())
                 }

@@ -1,0 +1,23 @@
+#+TITLE: E0005: unterminated literal
+
+A string or character literal reached the end of its line without a closing quote.
+
+Literals can't span lines. A string runs from ~"~ to the next ~"~ on the same line, and a character from ~'~ to the next ~'~.
+
+Erroneous example:
+
+#+begin_src graphene
+fn f() {
+    greeting = "hello
+}
+#+end_src
+
+Close the literal on the same line:
+
+#+begin_src graphene
+fn f() {
+    greeting = "hello"
+}
+#+end_src
+
+To put a line break inside a string, use the escape ~\n~. To put a quote inside one, escape it: ~\"~ in a string, or ~\'~ in a character.

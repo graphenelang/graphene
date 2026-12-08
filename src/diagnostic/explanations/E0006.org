@@ -1,0 +1,36 @@
+#+TITLE: E0006: unknown escape sequence
+
+A backslash in a string or character literal was followed by something that is not an escape.
+
+These are the escapes:
+
+| Escape        | Character                 |
+|---------------+---------------------------|
+| ~\a~          | bell (U+0007)             |
+| ~\b~          | backspace (U+0008)        |
+| ~\f~          | form feed (U+000C)        |
+| ~\n~          | line feed (U+000A)        |
+| ~\r~          | carriage return (U+000D)  |
+| ~\t~          | tab (U+0009)              |
+| ~\v~          | vertical tab (U+000B)     |
+| ~\\~          | backslash                 |
+| ~\"~          | double quote              |
+| ~\'~          | single quote              |
+| ~\0~          | null (U+0000)             |
+| ~\u~ or ~\U~  | 4 or 6 hex digits; see E0007 |
+
+Erroneous example:
+
+#+begin_src graphene
+fn f() {
+    path = "C:\games\saves"
+}
+#+end_src
+
+~\g~ and ~\s~ are not escapes. To write a backslash itself, double it:
+
+#+begin_src graphene
+fn f() {
+    path = "C:\\games\\saves"
+}
+#+end_src

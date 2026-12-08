@@ -1,0 +1,21 @@
+#+TITLE: E0003: decorators on a requirement that isn't a function
+
+A requirement in a ~where~ clause or ~constraint~ declaration had decorators, but it is not a function requirement.
+
+Decorators describe functions, for example ~@closer(])~ on an enclosing operator. A field requirement (~T.x: Int~) or a named constraint (~Ordered<T>~) has nothing for them to apply to.
+
+Erroneous example:
+
+#+begin_src graphene
+entity Grid<T> where @inline T.width: Int {
+    cells: [T]
+}
+#+end_src
+
+Remove the decorator:
+
+#+begin_src graphene
+entity Grid<T> where T.width: Int {
+    cells: [T]
+}
+#+end_src

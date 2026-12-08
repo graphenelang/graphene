@@ -1,0 +1,18 @@
+error: a character literal must hold exactly one character
+  ┌─ character_literals.gr:2:9
+  │
+2 │     a = 'ab'
+  │         ━━━━ this holds 2 characters
+  │
+  = help: for text, use a string literal in double quotes
+
+error[E0005]: unterminated character literal
+  ┌─ character_literals.gr:3:10
+  │
+3 │     b = '
+  │         ┬━ expected `'`
+  │         └─ character starts here
+  │
+  = note: literals can't span lines; use `\n` for a line break
+
+error: aborting due to 2 previous errors

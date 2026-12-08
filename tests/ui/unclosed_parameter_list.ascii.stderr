@@ -1,0 +1,13 @@
+error: expected `,` or `)`, found `{`
+ --> unclosed_parameter_list.gr:1:13
+  |
+1 | fn f(a: Int {
+  |     -       ^ expected `,` or `)`
+  |     |
+  |     list starts here
+help: close the list with `)`
+  |
+1 | fn f(a: Int) {
+  |            +
+
+error: aborting due to 1 previous error

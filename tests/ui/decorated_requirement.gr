@@ -1,0 +1,3 @@
+entity Grid<T> where @inline T.width: Int {
+    cells: [T]
+}

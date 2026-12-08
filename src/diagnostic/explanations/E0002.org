@@ -1,0 +1,27 @@
+#+TITLE: E0002: invalid assignment target
+
+The left side of ~=~ is not something that can be assigned to.
+
+Only three kinds of expression name a place that can hold a value:
+
+- a variable, such as ~x~;
+- a dereference, such as ~*pointer~;
+- a field, such as ~position.x~.
+
+Erroneous example:
+
+#+begin_src graphene
+fn f() {
+    1 + 2 = total
+}
+#+end_src
+
+~1 + 2~ computes a value; it does not name a place to store one. Put the place on the left:
+
+#+begin_src graphene
+fn f() {
+    total = 1 + 2
+}
+#+end_src
+
+To compare two values, use ~==~, not ~=~.

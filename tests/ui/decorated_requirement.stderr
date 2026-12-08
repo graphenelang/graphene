@@ -1,0 +1,12 @@
+error[E0003]: decorators on a requirement that isn't a function
+  ┌─ decorated_requirement.gr:1:22
+  │
+1 │ entity Grid<T> where @inline T.width: Int {
+  │                      ┳━━━━━━ ─ this requirement isn't a function
+  │                      ┗━ decorators apply only to functions
+help: remove the decorators
+  │
+1 │ entity Grid<T> where @inline T.width: Int {
+  │                      --------
+
+error: aborting due to 1 previous error

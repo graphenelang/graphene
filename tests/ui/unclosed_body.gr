@@ -1,0 +1,5 @@
+fn area(width: Int, height: Int) -> Int {
+    width * height
+
+fn perimeter(width: Int, height: Int) -> Int {
+    2 * (width + height)

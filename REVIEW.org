@@ -123,12 +123,14 @@ Lexer half fixed the same way. The lexer keeps the current line's graphemes and 
 - +The lexer test can't catch missing tokens.+ Fixed: it now compares the whole token list with ~assert_eq!~ instead of looping over the actual tokens.
 - Parser tests now cover operator expressions (items 6 and 10), but nothing else: declarations, entities, types and error recovery are untested.
 
-** TODO 26. ~main.rs~ issues
-- Errors go to stdout with ~println!~.
-- The process exits 0 even when there were errors.
-- ~if let Err … else if let Ok~ would be clearer as a ~match~.
-- A readline error panics.
-- It calls ~.unwrap()~ on ~add_history_entry~.
+** DONE 26. ~main.rs~ issues
+- +Errors go to stdout with ~println!~.+ They go to stderr through ~anstream~.
+- +The process exits 0 even when there were errors.+ It exits 1, after an "aborting due to N previous errors" line.
+- +~if let Err … else if let Ok~ would be clearer as a ~match~.+
+- +A readline error panics.+ It's reported, and the REPL exits with status 1.
+- +It calls ~.unwrap()~ on ~add_history_entry~.+ A failure is reported as a warning.
+
+Fixed with item 36. The token and syntax-tree dumps still go to stdout.
 
 ** DONE 27. Repo hygiene
 ~.DS_Store~ was committed. It's now in ~.gitignore~ and untracked with ~git rm --cached~.
@@ -165,6 +167,24 @@ Systems need the same once they're parsed. Externs are for FFI and don't have ge
 
 ** TODO 34. Check that onInit systems set every ~= onInit~ field
 Not a bug yet, since nothing checks types. Once something does, a component's ~= onInit~ fields must be covered by its ~@onInit~ systems together: each field set by exactly one of them, on every path through it. None setting a field is an error. Two setting the same field should be a warning or an error. Not decided.
+
+** DONE 36. Diagnostics could only point at one place
+A ~Diagnostic~ was one message, one line, and one column, shown with a single caret. That couldn't show errors with several relevant places, such as an unclosed delimiter and where it opened. It also couldn't give notes, help, or fixes. Tokens had only a line and column, so nothing could be underlined, and compound AST nodes had no positions at all.
+
+Fixed:
+- ~src/source.rs~: ~Span~ (byte offsets) and ~SourceMap~. Every file gets its own range of offsets in one address space, as in rustc, so a span alone says which file it's in. Line, column, and display width are worked out only when rendering.
+- Tokens carry a ~Span~. Every AST node does too: the large enums are now ~Expression { kind, span }~ and so on, with ~…Kind~ enums. An omitted return type has an empty span after the ~)~.
+- ~src/diagnostic/~: a ~Diagnostic~ has a level, an optional code, primary and secondary labels, notes, help, and suggested edits, built with chained methods. ~render::Emitter~ draws them rustc-style. Box drawing is the default, with heavy lines for primary labels and light lines for secondary ones. ~--charset ascii~ gives rustc-like ASCII instead. Color goes through ~anstyle~ and ~anstream~, which handle terminals, pipes, ~NO_COLOR~, and Windows consoles.
+- Error codes E0001–E0008, with Org explanations in ~src/diagnostic/explanations/~ that ~--explain~ prints.
+- Errors say what they found ("expected ~:~, found ~)~"). Unclosed delimiters label every delimiter left open, and several errors suggest a fix.
+- UI tests: ~tests/ui/*.gr~ against ~*.stderr~ (and ~*.ascii.stderr~). ~BLESS=1 cargo test --test ui~ rewrites the expected files.
+
+Known limitations:
+- A tab under an underline is copied as a tab, so the underline has a gap there. Tabs are rarely inside a span, since spans start and end on tokens.
+- Suggestions are drawn only when every edit is on one line. Otherwise just the "help:" line is shown.
+- Where several multi-line spans overlap, a bracket's horizontal line can cross another's margin column.
+- The Windows color path relies on ~anstream~ and hasn't been tested.
+- Item 18's limitation on complex scripts still applies.
 
 ** TODO 35. Enums aren't parsed
 ~enum E { A, B(Int) }~ fails with "expected decorator or declaration": ~Enum~ starts a declaration in ~at_declaration_start()~, but ~declaration()~ has no case for it. It needs the same generics and ~where~ clause as components (~generic_item()~ and ~where_clause()~ can be shared), then variants: plain, tuple and struct (~VariantDeclaration~).
