@@ -56,6 +56,31 @@ fn is_space(grapheme: &str) -> bool {
     grapheme.chars().all(char::is_whitespace)
 }
 
+/// Every `(` and `{` in `tokens` that's never closed, outermost first. A
+/// closer closes the nearest opener of its own kind, and one with no opener
+/// is ignored.
+///
+/// `[` isn't tracked: outside array and slice types it's an operator, and it
+/// may open a user-defined enclosing operator whose closer isn't `]`.
+#[must_use]
+pub fn unclosed_delimiters(tokens: &[Token]) -> Vec<&Token> {
+    let opener_of = |closer: TokenType| match closer {
+        TokenType::Rparen => Some(TokenType::Lparen),
+        TokenType::Rbrace => Some(TokenType::Lbrace),
+        _ => None,
+    };
+    tokens.iter().fold(Vec::new(), |mut open, token| {
+        if matches!(token.token_type, TokenType::Lparen | TokenType::Lbrace) {
+            open.push(token);
+        } else if let Some(opener) = opener_of(token.token_type)
+            && let Some(index) = open.iter().rposition(|t| t.token_type == opener)
+        {
+            open.truncate(index);
+        }
+        open
+    })
+}
+
 /// Whether a `list` may have a separator after its last item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trailing {
@@ -225,29 +250,9 @@ impl<'a> Parser<'a> {
         self.emit(diagnostic);
     }
 
-    /// Every `(`, `[`, and `{` in the file that's never closed, outermost
-    /// first. A closer closes the nearest opener of its own kind.
+    /// Every `(` and `{` in the file that's never closed, outermost first.
     fn unclosed_openers(&self) -> Vec<&'a Token> {
-        let closer_of = |opener: &str| match opener {
-            "(" => Some(")"),
-            "[" => Some("]"),
-            "{" => Some("}"),
-            _ => None,
-        };
-        self.tokens
-            .iter()
-            .filter(|token| is_symbol(token))
-            .fold(Vec::new(), |mut open, token| {
-                if closer_of(&token.value).is_some() {
-                    open.push(token);
-                } else if let Some(index) = open
-                    .iter()
-                    .rposition(|opener| closer_of(&opener.value) == Some(token.value.as_str()))
-                {
-                    open.truncate(index);
-                }
-                open
-            })
+        unclosed_delimiters(self.tokens)
     }
 
     /// Consumes `closer`, the match for `opener`. Otherwise records an error
@@ -444,11 +449,76 @@ impl<'a> Parser<'a> {
             self.expected("expected end of file");
         }
 
+        self.finish(program)
+    }
+
+    /// Parses the whole file as the body of an implicit function named
+    /// `name`, with no parameters and a `()` return type. Top-level pragmas
+    /// are allowed among the statements. Used for REPL entries.
+    ///
+    /// `name` needn't appear in the source. The REPL gives each entry a name
+    /// that no identifier can spell, so it can't clash with a declaration.
+    /// The function's span is the whole file.
+    ///
+    /// # Errors
+    ///
+    /// Returns every diagnostic found. After an error, parsing resumes at the
+    /// next declaration, as in [`Parser::parse`].
+    pub fn parse_body(mut self, name: &'a Token) -> Result<Program<'a>, Vec<Diagnostic>> {
+        let mut program = Program::new();
+        let mut body = Vec::new();
+        while let Some(token) = self.peek() {
+            let start = self.current;
+            let result = match token.token_type {
+                TokenType::Rbrace | TokenType::Rparen => {
+                    self.unexpected_closer(token);
+                    Err(())
+                }
+                TokenType::At if self.is_joined("@", "@") => {
+                    self.pragma().map(|pragma| program.pragmas.push(pragma))
+                }
+                _ => self.expression().map(|statement| body.push(statement)),
+            };
+            if result.is_err() {
+                self.synchronize(start);
+            }
+        }
+
+        let span = Span::new(self.file.start(), self.file.end());
+        program.declarations.push(Declaration {
+            kind: DeclarationKind::Function {
+                decorators: Vec::new(),
+                name: FunctionName::Name(name),
+                generics: Vec::new(),
+                parameters: Vec::new(),
+                return_type: Type {
+                    kind: TypeKind::Tuple(Vec::new()),
+                    span: Span::empty_at(span.start),
+                },
+                requirements: Vec::new(),
+                body,
+            },
+            span,
+        });
+        self.finish(program)
+    }
+
+    /// `program`, or every diagnostic recorded if there were any.
+    fn finish(self, program: Program<'a>) -> Result<Program<'a>, Vec<Diagnostic>> {
         if self.errors.is_empty() {
             Ok(program)
         } else {
             Err(self.errors)
         }
+    }
+
+    /// Records that `token`, a `}` or `)`, closes nothing.
+    fn unexpected_closer(&mut self, token: &Token) {
+        self.emit(
+            Diagnostic::error(format!("unexpected closing `{}`", token.value))
+                .primary(token.span, "nothing here to close")
+                .help("check that every opening delimiter before this is closed once"),
+        );
     }
 
     fn program(&mut self) -> Program<'a> {
@@ -457,11 +527,7 @@ impl<'a> Parser<'a> {
             let start = self.current;
             let result = match token.token_type {
                 TokenType::Rbrace | TokenType::Rparen => {
-                    self.emit(
-                        Diagnostic::error(format!("unexpected closing `{}`", token.value))
-                            .primary(token.span, "nothing here to close")
-                            .help("check that every opening delimiter before this is closed once"),
-                    );
+                    self.unexpected_closer(token);
                     Err(())
                 }
                 TokenType::Operator => {
@@ -1915,5 +1981,108 @@ mod tests {
                 "Hash<S>",
             ])
         );
+    }
+
+    /// The implicit function's name in the `parse_body` tests.
+    fn entry_name(map: &SourceMap) -> Token {
+        let file = map.file(0).expect("the map has a file");
+        Token::new(
+            TokenType::Name,
+            "<repl:1>".to_owned(),
+            Span::empty_at(file.start()),
+        )
+    }
+
+    /// Parses `source` with `parse_body`. Returns the number of pragmas and
+    /// each statement of the implicit function, rendered. Checks the
+    /// function's name, signature and span along the way.
+    fn body_statements(source: &str) -> Result<(usize, Vec<String>), Vec<String>> {
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", source);
+        let name = entry_name(&map);
+        let file = &map[id];
+        let mut lexer = Lexer::new(file);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let program = Parser::new(file, tokens)
+            .parse_body(&name)
+            .map_err(|errors| errors.into_iter().map(|e| e.message).collect::<Vec<_>>())?;
+        match program.declarations.as_slice() {
+            [
+                Declaration {
+                    kind:
+                        DeclarationKind::Function {
+                            name: FunctionName::Name(function_name),
+                            parameters,
+                            return_type,
+                            body,
+                            ..
+                        },
+                    span,
+                },
+            ] => {
+                assert_eq!(function_name.value, "<repl:1>");
+                assert!(parameters.is_empty());
+                assert!(matches!(&return_type.kind, TypeKind::Tuple(types) if types.is_empty()));
+                assert_eq!(*span, Span::new(file.start(), file.end()));
+                Ok((program.pragmas.len(), body.iter().map(render).collect()))
+            }
+            other => panic!("expected one function, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bodies_hold_statements_over_several_lines() {
+        assert_eq!(body_statements(""), Ok((0, Vec::new())));
+        assert_eq!(
+            body_statements("x = 1\nf(\n  x,\n  2)\n*p = y"),
+            Ok((
+                0,
+                vec![
+                    "x = 1".to_owned(),
+                    "f(x, 2)".to_owned(),
+                    "*p = y".to_owned()
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn bodies_hold_declarations_and_pragmas() {
+        let (pragmas, statements) =
+            body_statements("@@feature(x)\nfn f() {\n  1\n}\nentity e { x: Int }\nf()")
+                .expect("source should parse");
+        assert_eq!(pragmas, 1);
+        assert_eq!(statements.len(), 3);
+        assert!(statements[0].starts_with("Declaration"));
+        assert!(statements[1].starts_with("Declaration"));
+        assert_eq!(statements[2], "f()");
+    }
+
+    #[test]
+    fn body_errors_recover_at_the_next_declaration() {
+        assert_eq!(
+            body_statements("}"),
+            Err(vec!["unexpected closing `}`".to_owned()])
+        );
+        assert_eq!(
+            body_statements("1 = 2\nfn f(a) { a }\nfn g() { 1 }"),
+            Err(vec![
+                "invalid assignment target".to_owned(),
+                "expected `:`, found `)`".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn unclosed_delimiters_skip_square_brackets() {
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", "fn [(a: Int) { (b [");
+        let mut lexer = Lexer::new(&map[id]);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let open: Vec<&str> = unclosed_delimiters(tokens)
+            .into_iter()
+            .map(|token| token.value.as_str())
+            .collect();
+        assert_eq!(open, ["{", "("]);
     }
 }

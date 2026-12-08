@@ -20,14 +20,21 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use rustyline::DefaultEditor;
+use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::{Editor, Helper};
 use unicode_normalization::UnicodeNormalization;
 
 use graphene::diagnostic::Diagnostic;
 use graphene::diagnostic::codes::Code;
 use graphene::diagnostic::render::{Charset, Emitter};
-use graphene::source::{FileId, SourceMap};
+use graphene::repl::needs_more_input;
+use graphene::source::{FileId, SourceMap, Span};
+use graphene::token::{Token, TokenType};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -112,14 +119,31 @@ fn report(text: &str) {
 
 /// Lexes and parses the file `id`, printing its tokens and syntax tree, or
 /// its diagnostics. Returns the number of errors.
-fn build(map: &SourceMap, id: FileId, emitter: &Emitter) -> usize {
+///
+/// With `implicit_function`, the file is parsed as the body of a function of
+/// that name, as a REPL entry is. Otherwise it's parsed as a whole program.
+fn build(map: &SourceMap, id: FileId, implicit_function: Option<&str>, emitter: &Emitter) -> usize {
     let file = &map[id];
+    // The function's name isn't in the source, so its token sits, empty, at
+    // the start of the file.
+    let function_name = implicit_function.map(|name| {
+        Token::new(
+            TokenType::Name,
+            name.to_owned(),
+            Span::empty_at(file.start()),
+        )
+    });
     let mut lexer = graphene::lexer::Lexer::new(file);
     let errors = match lexer.tokenize() {
         Err(errors) => errors.clone(),
         Ok(tokens) => {
             println!("tokens: {tokens:?}");
-            match graphene::parser::Parser::new(file, tokens).parse() {
+            let parser = graphene::parser::Parser::new(file, tokens);
+            let result = match &function_name {
+                Some(name) => parser.parse_body(name),
+                None => parser.parse(),
+            };
+            match result {
                 Ok(program) => {
                     println!("program: {program:#?}");
                     Vec::new()
@@ -149,7 +173,7 @@ fn build_file(path: &Path, emitter: &Emitter) -> ExitCode {
     };
     let id = map.add_file(path.display().to_string(), source.nfc().collect::<String>());
 
-    let errors = build(&map, id, emitter);
+    let errors = build(&map, id, None, emitter);
     match emitter.summary(errors) {
         Some(summary) => {
             report(&summary);
@@ -159,10 +183,40 @@ fn build_file(path: &Path, emitter: &Emitter) -> ExitCode {
     }
 }
 
-/// Reads lines and compiles each. Every entry becomes a file of its own in
-/// one source map, named `<repl:N>`.
+/// Line-editor support for the REPL. Pressing Enter while a `(` or `{` is
+/// still open starts a new line of the same entry instead of submitting it.
+struct EntryHelper;
+
+impl Completer for EntryHelper {
+    type Candidate = String;
+}
+
+impl Hinter for EntryHelper {
+    type Hint = String;
+}
+
+impl Highlighter for EntryHelper {}
+
+impl Validator for EntryHelper {
+    fn validate(&self, context: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        Ok(if needs_more_input(context.input()) {
+            ValidationResult::Incomplete
+        } else {
+            ValidationResult::Valid(None)
+        })
+    }
+}
+
+impl Helper for EntryHelper {}
+
+/// Reads entries and compiles each. An entry may span several lines, and is
+/// parsed as the body of an implicit function. Every entry becomes a file of
+/// its own in one source map, named `<repl:N>`, and its function gets the
+/// same name, which no identifier can spell.
+///
+/// Ctrl-C discards the entry being typed, and Ctrl-D ends the session.
 fn repl(emitter: &Emitter) -> ExitCode {
-    let mut editor = match DefaultEditor::new() {
+    let mut editor = match Editor::<EntryHelper, DefaultHistory>::new() {
         Ok(editor) => editor,
         Err(err) => {
             let message = format!("couldn't start the line editor: {err}");
@@ -170,19 +224,25 @@ fn repl(emitter: &Emitter) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    editor.set_helper(Some(EntryHelper));
 
     let mut map = SourceMap::new();
-    for entry in 1.. {
+    let mut entry = 1;
+    loop {
         match editor.readline(">> ") {
-            Ok(line) => {
-                if let Err(err) = editor.add_history_entry(line.as_str()) {
-                    let message = format!("couldn't add the line to history: {err}");
+            Ok(text) if text.trim().is_empty() => {}
+            Ok(text) => {
+                if let Err(err) = editor.add_history_entry(text.as_str()) {
+                    let message = format!("couldn't add the entry to history: {err}");
                     report(&emitter.render(&Diagnostic::warning(message), &map));
                 }
-                let id = map.add_file(format!("<repl:{entry}>"), line.nfc().collect::<String>());
-                build(&map, id, emitter);
+                let name = format!("<repl:{entry}>");
+                let id = map.add_file(name.as_str(), text.nfc().collect::<String>());
+                build(&map, id, Some(&name), emitter);
+                entry += 1;
             }
-            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
+            Err(ReadlineError::Interrupted) => {}
+            Err(ReadlineError::Eof) => break,
             Err(err) => {
                 let message = format!("couldn't read a line: {err}");
                 report(&emitter.render(&Diagnostic::error(message), &map));

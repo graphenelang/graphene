@@ -188,3 +188,11 @@ Known limitations:
 
 ** TODO 35. Enums aren't parsed
 ~enum E { A, B(Int) }~ fails with "expected decorator or declaration": ~Enum~ starts a declaration in ~at_declaration_start()~, but ~declaration()~ has no case for it. It needs the same generics and ~where~ clause as components (~generic_item()~ and ~where_clause()~ can be shared), then variants: plain, tuple and struct (~VariantDeclaration~).
+
+** TODO 37. The entry-point name should be a compiler setting
+Not a bug yet, since nothing runs programs. Each REPL entry is parsed by ~Parser::parse_body()~ as the body of an implicit function. The REPL names it after the entry, ~<repl:N>~, which no identifier can spell, so it can't clash with a user's declarations (like a Lisp gensym). Once there's a compiler driver, the entry-point name should be a setting: ~main~ by default for files, and the entry's name in the REPL. Name mangling can then map the internal names to whatever the backend needs.
+
+** TODO 38. Only one error per body
+After an error in a statement, recovery skips to the next declaration, so later statements in the same body go unchecked. ~fn f() {\n1 = 2\nx = 3 = 4\n}~ reports only the first mistake. In a file, ~braced()~ gives up on the whole function, and ~synchronize()~ resumes at the next top-level declaration. ~parse_body()~ resumes at the next nested declaration, which is no better for plain statements.
+
+The reason is that statements have no terminator, so the parser can't tell where a broken one ends. One option is to treat a line break as a likely boundary: after an error, skip to the first token at bracket depth 0 that starts a new line. The parser already reads the source around tokens for operator spacing, so it can see line breaks without new tokens. Whatever is chosen should agree with how a line break ends a statement once that's decided. Not decided.
