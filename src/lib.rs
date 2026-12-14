@@ -21,4 +21,5 @@ pub mod lexer;
 pub mod parser;
 pub mod repl;
 pub mod source;
+pub mod symbol;
 pub mod token;
