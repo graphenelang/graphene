@@ -34,6 +34,7 @@ use graphene::diagnostic::codes::Code;
 use graphene::diagnostic::render::{Charset, Emitter};
 use graphene::repl::needs_more_input;
 use graphene::source::{FileId, SourceMap, Span};
+use graphene::symbol::Symbol;
 use graphene::token::{Token, TokenType};
 
 #[derive(Parser)]
@@ -129,7 +130,7 @@ fn build(map: &SourceMap, id: FileId, implicit_function: Option<&str>, emitter: 
     let function_name = implicit_function.map(|name| {
         Token::new(
             TokenType::Name,
-            name.to_owned(),
+            Symbol::intern(name),
             Span::empty_at(file.start()),
         )
     });

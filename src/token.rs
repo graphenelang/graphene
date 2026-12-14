@@ -16,6 +16,7 @@
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
 use crate::source::Span;
+use crate::symbol::Symbol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
@@ -61,12 +62,12 @@ pub enum TokenType {
     EOF,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
     pub token_type: TokenType,
     /// The token's meaning: a name or keyword as written, or a literal's value
     /// with its escapes applied.
-    pub value: String,
+    pub value: Symbol,
     /// Where the token is, covering all of its text (e.g. a string literal's
     /// quotes). Empty for EOF.
     pub span: Span,
@@ -74,7 +75,7 @@ pub struct Token {
 
 impl Token {
     #[must_use]
-    pub fn new(token_type: TokenType, value: String, span: Span) -> Self {
+    pub fn new(token_type: TokenType, value: Symbol, span: Span) -> Self {
         Token {
             token_type,
             value,

@@ -26,6 +26,7 @@ use crate::{
     },
     diagnostic::{Diagnostic, codes},
     source::{SourceFile, Span},
+    symbol::{Symbol, sym},
     token::{Token, TokenType},
 };
 
@@ -162,21 +163,21 @@ impl<'a> Parser<'a> {
     }
 
     /// True if the current token is the operator `value`.
-    fn check_op(&self, value: &str) -> bool {
+    fn check_op(&self, value: Symbol) -> bool {
         self.peek()
             .is_some_and(|t| t.token_type == TokenType::Operator && t.value == value)
     }
 
     /// True if the current token is the symbol `value`, whatever its token type
     /// (e.g. `)` is `Rparen` but `]` and `>` are `Operator`).
-    fn check_symbol(&self, value: &str) -> bool {
+    fn check_symbol(&self, value: Symbol) -> bool {
         self.peek()
             .is_some_and(|t| is_symbol(t) && t.value == value)
     }
 
     /// True if the current and next tokens are the symbols `first` and
     /// `second` with nothing between them, e.g. `->` or `@@`.
-    fn is_joined(&self, first: &str, second: &str) -> bool {
+    fn is_joined(&self, first: Symbol, second: Symbol) -> bool {
         let (Some(a), Some(b)) = (self.peek(), self.peek_next()) else {
             return false;
         };
@@ -193,7 +194,7 @@ impl<'a> Parser<'a> {
     /// How `token` reads in a message, e.g. "`)`", "identifier `x`", or
     /// "end of file".
     fn describe(&self, token: &Token) -> String {
-        let text = self.file.slice(token.span).unwrap_or(&token.value);
+        let text = self.file.slice(token.span).unwrap_or(token.value.as_str());
         match token.token_type {
             TokenType::EOF => "end of file".to_owned(),
             TokenType::Name => format!("identifier `{text}`"),
@@ -235,7 +236,7 @@ impl<'a> Parser<'a> {
     /// Records that the file ended inside `opener`, which `closer` closes.
     /// Every other delimiter left open is labeled too, since the missing
     /// closer often belongs to an outer one.
-    fn unclosed(&mut self, opener: &Token, closer: &str) {
+    fn unclosed(&mut self, opener: &Token, closer: Symbol) {
         let diagnostic = Diagnostic::error("unclosed delimiter")
             .code(codes::UNCLOSED_DELIMITER)
             .primary(self.error_span(), format!("expected `{closer}`"))
@@ -257,7 +258,7 @@ impl<'a> Parser<'a> {
 
     /// Consumes `closer`, the match for `opener`. Otherwise records an error
     /// pointing at both, and fails.
-    fn close(&mut self, opener: &'a Token, closer: &str) -> Result<&'a Token, ()> {
+    fn close(&mut self, opener: &'a Token, closer: Symbol) -> Result<&'a Token, ()> {
         if self.check_symbol(closer) {
             return self.next().ok_or(());
         }
@@ -354,8 +355,8 @@ impl<'a> Parser<'a> {
     /// checked that the current token is the opening symbol.
     fn list<T>(
         &mut self,
-        close: &str,
-        separator: &str,
+        close: Symbol,
+        separator: Symbol,
         trailing: Trailing,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
     ) -> Result<Vec<T>, ()> {
@@ -400,7 +401,7 @@ impl<'a> Parser<'a> {
     /// Records that a list item was followed by neither its separator nor the
     /// list's closer. If what follows usually comes after the list, such as
     /// the `{` of a body, suggests closing the list.
-    fn missing_separator(&mut self, opener: &Token, separator: &str, close: &str) {
+    fn missing_separator(&mut self, opener: &Token, separator: Symbol, close: Symbol) {
         let mut diagnostic = self
             .expected_error(&format!("expected `{separator}` or `{close}`"))
             .secondary(opener.span, "list starts here");
@@ -411,7 +412,7 @@ impl<'a> Parser<'a> {
             diagnostic = diagnostic.suggest(
                 format!("close the list with `{close}`"),
                 self.gap_here(),
-                close,
+                close.as_str(),
             );
         }
         self.emit(diagnostic);
@@ -423,7 +424,7 @@ impl<'a> Parser<'a> {
     /// caller. A trailing separator is an error from `item`.
     fn separated<T>(
         &mut self,
-        separator: &str,
+        separator: Symbol,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
     ) -> Result<Vec<T>, ()> {
         let mut items = vec![item(self)?];
@@ -474,7 +475,7 @@ impl<'a> Parser<'a> {
                     self.unexpected_closer(token);
                     Err(())
                 }
-                TokenType::At if self.is_joined("@", "@") => {
+                TokenType::At if self.is_joined(sym::AT, sym::AT) => {
                     self.pragma().map(|pragma| program.pragmas.push(pragma))
                 }
                 _ => self.expression().map(|statement| body.push(statement)),
@@ -534,7 +535,7 @@ impl<'a> Parser<'a> {
                     self.expected("expected pragma or declaration");
                     Err(())
                 }
-                TokenType::At if self.is_joined("@", "@") => {
+                TokenType::At if self.is_joined(sym::AT, sym::AT) => {
                     self.pragma().map(|pragma| program.pragmas.push(pragma))
                 }
                 _ => self
@@ -590,7 +591,7 @@ impl<'a> Parser<'a> {
         let mut open_parens = 0;
         loop {
             let Some(token) = self.peek() else {
-                self.unclosed(opener, ")");
+                self.unclosed(opener, sym::RPAREN);
                 return Err(());
             };
             match token.token_type {
@@ -683,7 +684,7 @@ impl<'a> Parser<'a> {
     fn entity_or_component(&mut self) -> Result<EntityDeclaration<'a>, ()> {
         let name = self.consume(TokenType::Name, "expected entity name")?;
 
-        if self.check(TokenType::Lbrace) || self.check_op("<") {
+        if self.check(TokenType::Lbrace) || self.check_op(sym::LT) {
             self.component(name)
         } else if self.check(TokenType::Equal) {
             self.next();
@@ -698,8 +699,8 @@ impl<'a> Parser<'a> {
     }
 
     fn component(&mut self, name: &'a Token) -> Result<EntityDeclaration<'a>, ()> {
-        let generics = if self.check_op("<") {
-            self.list(">", ",", Trailing::Allowed, Self::generic_item)?
+        let generics = if self.check_op(sym::LT) {
+            self.list(sym::GT, sym::COMMA, Trailing::Allowed, Self::generic_item)?
         } else {
             Vec::new()
         };
@@ -712,7 +713,7 @@ impl<'a> Parser<'a> {
 
         self.check_or_error(TokenType::Lbrace, "expected `{`")?;
 
-        let field_declarations = self.list("}", ",", Trailing::Allowed, |p| {
+        let field_declarations = self.list(sym::RBRACE, sym::COMMA, Trailing::Allowed, |p| {
             let start = p.current;
             let name = p.consume(TokenType::Name, "expected field name")?;
 
@@ -726,7 +727,7 @@ impl<'a> Parser<'a> {
                 // `onInit + 1` is still an expression.
                 let is_on_init = p
                     .peek()
-                    .is_some_and(|t| t.token_type == TokenType::Name && t.value == "onInit")
+                    .is_some_and(|t| t.token_type == TokenType::Name && t.value == sym::ON_INIT)
                     && p.peek_next().is_none_or(|t| {
                         t.token_type == TokenType::Comma || t.token_type == TokenType::Rbrace
                     });
@@ -759,7 +760,7 @@ impl<'a> Parser<'a> {
     fn where_clause(&mut self) -> Result<Vec<Requirement<'a>>, ()> {
         self.next();
 
-        self.separated(",", Self::requirement)
+        self.separated(sym::COMMA, Self::requirement)
     }
 
     fn requirement(&mut self) -> Result<Requirement<'a>, ()> {
@@ -802,8 +803,12 @@ impl<'a> Parser<'a> {
                     let name = self.function_name()?;
 
                     self.check_or_error(TokenType::Lparen, "expected parameter list")?;
-                    let parameters =
-                        self.list(")", ",", Trailing::Allowed, Self::type_declaration)?;
+                    let parameters = self.list(
+                        sym::RPAREN,
+                        sym::COMMA,
+                        Trailing::Allowed,
+                        Self::type_declaration,
+                    )?;
 
                     let return_type = self.return_type()?;
 
@@ -873,7 +878,7 @@ impl<'a> Parser<'a> {
 
     /// `-> Type`, or `()` with an empty span if there's no arrow.
     fn return_type(&mut self) -> Result<Type<'a>, ()> {
-        if self.is_joined("-", ">") {
+        if self.is_joined(sym::MINUS, sym::GT) {
             self.next();
             self.next(); // consume the ->
             self.type_declaration()
@@ -891,7 +896,7 @@ impl<'a> Parser<'a> {
 
         let constraints = if self.check(TokenType::Colon) {
             self.next();
-            self.separated("+", Self::constraint)?
+            self.separated(sym::PLUS, Self::constraint)?
         } else {
             Vec::new()
         };
@@ -907,8 +912,13 @@ impl<'a> Parser<'a> {
         let start = self.current;
         let name = self.consume(TokenType::Name, "expected constraint name")?;
 
-        let arguments = if self.check_op("<") {
-            self.list(">", ",", Trailing::Allowed, Self::type_declaration)?
+        let arguments = if self.check_op(sym::LT) {
+            self.list(
+                sym::GT,
+                sym::COMMA,
+                Trailing::Allowed,
+                Self::type_declaration,
+            )?
         } else {
             Vec::new()
         };
@@ -941,7 +951,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !self.check(TokenType::Rbrace) {
             if self.peek().is_none() {
-                self.unclosed(opener, "}");
+                self.unclosed(opener, sym::RBRACE);
                 return Err(());
             }
             items.push(item(self)?);
@@ -956,7 +966,7 @@ impl<'a> Parser<'a> {
 
         let mut fields = Vec::new();
         if self.check(TokenType::Lparen) {
-            fields = self.list(")", ",", Trailing::Allowed, |p| {
+            fields = self.list(sym::RPAREN, sym::COMMA, Trailing::Allowed, |p| {
                 let mut field_name = None;
                 if p.check(TokenType::Name) {
                     field_name = p.next(); // consume the field name
@@ -986,21 +996,21 @@ impl<'a> Parser<'a> {
         let current_token = self.peek_or_error("expected type")?;
         match current_token.token_type {
             TokenType::Lparen => Ok(TypeKind::Tuple(self.list(
-                ")",
-                ",",
+                sym::RPAREN,
+                sym::COMMA,
                 Trailing::Allowed,
                 Self::type_declaration,
             )?)),
-            TokenType::Operator if current_token.value == "[" => {
+            TokenType::Operator if current_token.value == sym::LBRACKET => {
                 self.next();
                 let type_decl = self.type_declaration()?;
-                if !self.check_op(";") {
-                    if self.check_op("]") {
+                if !self.check_op(sym::SEMICOLON) {
+                    if self.check_op(sym::RBRACKET) {
                         self.next();
                         return Ok(TypeKind::Slice(Box::new(type_decl)));
                     }
                     if self.peek().is_none() {
-                        self.unclosed(current_token, "]");
+                        self.unclosed(current_token, sym::RBRACKET);
                     } else {
                         let diagnostic = self
                             .expected_error("expected `;` or `]`")
@@ -1024,23 +1034,28 @@ impl<'a> Parser<'a> {
                 }
                 self.next();
 
-                self.close(current_token, "]")?;
+                self.close(current_token, sym::RBRACKET)?;
                 Ok(TypeKind::Array(Box::new(type_decl), array_length))
             }
             TokenType::Name => {
                 self.next();
-                let generics = if self.check_op("<") {
-                    self.list(">", ",", Trailing::Allowed, Self::type_declaration)?
+                let generics = if self.check_op(sym::LT) {
+                    self.list(
+                        sym::GT,
+                        sym::COMMA,
+                        Trailing::Allowed,
+                        Self::type_declaration,
+                    )?
                 } else {
                     Vec::new()
                 };
                 Ok(TypeKind::Entity(current_token, generics))
             }
-            TokenType::Operator if current_token.value == "*" => {
+            TokenType::Operator if current_token.value == sym::STAR => {
                 self.next(); // consume the *
                 Ok(TypeKind::Pointer(Box::new(self.type_declaration()?)))
             }
-            TokenType::Operator if current_token.value == "?" => {
+            TokenType::Operator if current_token.value == sym::QUESTION => {
                 self.next(); // consume the ?
                 Ok(TypeKind::Option(Box::new(self.type_declaration()?)))
             }
@@ -1053,7 +1068,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     return Ok(TypeKind::Set(Box::new(key)));
                 } else if self.peek().is_none() {
-                    self.unclosed(current_token, "}");
+                    self.unclosed(current_token, sym::RBRACE);
                     return Err(());
                 } else {
                     let diagnostic = self
@@ -1065,7 +1080,7 @@ impl<'a> Parser<'a> {
                 }
 
                 let value = self.type_declaration()?;
-                self.close(current_token, "}")?;
+                self.close(current_token, sym::RBRACE)?;
                 Ok(TypeKind::Map(Box::new(key), Box::new(value)))
             }
             _ => {
@@ -1079,7 +1094,7 @@ impl<'a> Parser<'a> {
         let name = self.function_name()?;
 
         self.check_or_error(TokenType::Lparen, "expected `(`")?;
-        let parameters = self.list(")", ",", Trailing::Allowed, |p| {
+        let parameters = self.list(sym::RPAREN, sym::COMMA, Trailing::Allowed, |p| {
             let name = p.consume(TokenType::Name, "expected parameter name")?;
             p.consume(TokenType::Colon, "expected `:`")?;
             Ok((name, p.type_declaration()?))
@@ -1253,7 +1268,7 @@ impl<'a> Parser<'a> {
 
     /// True if the current token is a lone `&` or `*`.
     fn is_reference_operator(&self) -> bool {
-        self.operator_run() == 1 && matches!(self.current_token().value.as_str(), "&" | "*")
+        self.operator_run() == 1 && matches!(self.current_token().value, sym::AMPERSAND | sym::STAR)
     }
 
     /// `&x` or `*x`, which bind to the operand right after them.
@@ -1267,7 +1282,7 @@ impl<'a> Parser<'a> {
         } else {
             self.call()?
         };
-        let kind = if operator.value == "&" {
+        let kind = if operator.value == sym::AMPERSAND {
             ExpressionKind::Reference(Box::new(operand))
         } else {
             ExpressionKind::Dereference(Box::new(operand))
@@ -1304,7 +1319,8 @@ impl<'a> Parser<'a> {
 
         loop {
             let kind = if self.check(TokenType::Lparen) {
-                let arguments = self.list(")", ",", Trailing::Allowed, Self::expression)?;
+                let arguments =
+                    self.list(sym::RPAREN, sym::COMMA, Trailing::Allowed, Self::expression)?;
                 ExpressionKind::Call {
                     callee: Box::new(expr),
                     arguments,
@@ -1353,7 +1369,7 @@ impl<'a> Parser<'a> {
                 let start = self.current;
                 self.next(); // consume the opening parenthesis
                 let inner = self.expression()?;
-                self.close(token, ")")?;
+                self.close(token, sym::RPAREN)?;
                 // The parentheses only group, so the kind is the inner
                 // expression's. The span takes them in, to match the source.
                 Ok(Expression {
@@ -1401,7 +1417,9 @@ mod tests {
 
     fn render(expression: &Expression) -> String {
         match &expression.kind {
-            ExpressionKind::Variable(token) | ExpressionKind::Literal(token) => token.value.clone(),
+            ExpressionKind::Variable(token) | ExpressionKind::Literal(token) => {
+                token.value.to_string()
+            }
             ExpressionKind::Operators(items) => {
                 let items: Vec<String> = items
                     .iter()
@@ -1697,11 +1715,11 @@ mod tests {
             let mut lexer = Lexer::new(file);
             let tokens = lexer.tokenize().expect("source should lex");
             let mut parser = Parser::new(file, tokens);
-            let result = parser.list(">", "+", trailing, |p| {
+            let result = parser.list(sym::GT, sym::PLUS, trailing, |p| {
                 p.consume(TokenType::Name, "expected name")
             });
             match result {
-                Ok(items) => Ok(items.iter().map(|t| t.value.clone()).collect()),
+                Ok(items) => Ok(items.iter().map(|t| t.value.to_string()).collect()),
                 Err(()) => Err(parser
                     .errors
                     .iter()
@@ -1738,11 +1756,12 @@ mod tests {
             let mut lexer = Lexer::new(file);
             let tokens = lexer.tokenize().expect("source should lex");
             let mut parser = Parser::new(file, tokens);
-            let result = parser.separated("+", |p| p.consume(TokenType::Name, "expected name"));
+            let result =
+                parser.separated(sym::PLUS, |p| p.consume(TokenType::Name, "expected name"));
             match result {
                 Ok(items) => {
                     let items: Vec<&str> = items.iter().map(|t| t.value.as_str()).collect();
-                    Ok((items.join(" "), parser.current_token().value.clone()))
+                    Ok((items.join(" "), parser.current_token().value.to_string()))
                 }
                 Err(()) => Err(parser
                     .errors
@@ -1815,7 +1834,7 @@ mod tests {
     fn render_type(type_: &Type) -> String {
         let list = |items: &[Type]| items.iter().map(render_type).collect::<Vec<_>>().join(", ");
         match &type_.kind {
-            TypeKind::Entity(name, arguments) if arguments.is_empty() => name.value.clone(),
+            TypeKind::Entity(name, arguments) if arguments.is_empty() => name.value.to_string(),
             TypeKind::Entity(name, arguments) => format!("{}<{}>", name.value, list(arguments)),
             TypeKind::Array(element, length) => {
                 format!("[{}; {}]", render_type(element), length.value)
@@ -1901,7 +1920,7 @@ mod tests {
         let tokens = lexer.tokenize().expect("source should lex");
         let render_constraint = |c: &Constraint| {
             if c.arguments.is_empty() {
-                c.name.value.clone()
+                c.name.value.to_string()
             } else {
                 let arguments: Vec<String> = c.arguments.iter().map(render_type).collect();
                 format!("{}<{}>", c.name.value, arguments.join(", "))
@@ -1988,7 +2007,7 @@ mod tests {
         let file = map.file(0).expect("the map has a file");
         Token::new(
             TokenType::Name,
-            "<repl:1>".to_owned(),
+            Symbol::intern("<repl:1>"),
             Span::empty_at(file.start()),
         )
     }
@@ -2020,7 +2039,7 @@ mod tests {
                     span,
                 },
             ] => {
-                assert_eq!(function_name.value, "<repl:1>");
+                assert_eq!(function_name.value.as_str(), "<repl:1>");
                 assert!(parameters.is_empty());
                 assert!(matches!(&return_type.kind, TypeKind::Tuple(types) if types.is_empty()));
                 assert_eq!(*span, Span::new(file.start(), file.end()));

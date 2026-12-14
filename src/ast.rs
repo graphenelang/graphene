@@ -138,14 +138,16 @@ impl FunctionName<'_> {
 impl fmt::Display for FunctionName<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            FunctionName::Name(token) => f.write_str(&token.value),
+            FunctionName::Name(token) => f.write_str(token.value.as_str()),
             FunctionName::Operator(tokens) => write_tokens(f, tokens),
         }
     }
 }
 
 fn write_tokens(f: &mut fmt::Formatter, tokens: &[Token]) -> fmt::Result {
-    tokens.iter().try_for_each(|t| f.write_str(&t.value))
+    tokens
+        .iter()
+        .try_for_each(|t| f.write_str(t.value.as_str()))
 }
 
 /// The span from the first of `tokens` to the last. Operators always have at
