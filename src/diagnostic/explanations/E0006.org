@@ -19,6 +19,8 @@ These are the escapes:
 | ~\0~          | null (U+0000)             |
 | ~\u~ or ~\U~  | 4 or 6 hex digits; see E0007 |
 
+In a string, a ~\~ at the end of a line joins it to the next line, skipping the line break and the whitespace after it; see E0005.
+
 Erroneous example:
 
 #+begin_src graphene

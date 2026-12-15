@@ -1,0 +1,7 @@
+// Strings may span lines. A `\` before a line break joins the lines.
+fn f() {
+    poem = "roses are red,
+    violets are blue"
+    joined = "one, \
+              two"
+}

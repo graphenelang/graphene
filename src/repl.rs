@@ -19,24 +19,27 @@
 
 use bumpalo::Bump;
 
-use crate::lexer::Lexer;
+use crate::lexer::{Lexer, is_unterminated_string};
 use crate::parser::unclosed_delimiters;
 use crate::source::SourceMap;
 
-/// True if `text` can't be a whole REPL entry yet, because a `(` or `{` in it
-/// is still open.
+/// True if `text` can't be a whole REPL entry yet, because a `(` or `{` or
+/// a string literal in it is still open.
 ///
-/// Text that doesn't lex counts as finished, so its errors are shown right
-/// away instead of waiting for more lines. So does text with extra closers,
-/// which the parser reports.
+/// Other text that doesn't lex counts as finished, so its errors are shown
+/// right away instead of waiting for more lines. So does text with extra
+/// closers, which the parser reports.
 #[must_use]
 pub fn needs_more_input(text: &str) -> bool {
     let mut map = SourceMap::new();
     let id = map.add_file("<input>", text);
     let arena = Bump::new();
-    Lexer::new(&map[id], &arena)
-        .tokenize()
-        .is_ok_and(|tokens| !unclosed_delimiters(tokens).is_empty())
+    match Lexer::new(&map[id], &arena).tokenize() {
+        Ok(tokens) => !unclosed_delimiters(tokens).is_empty(),
+        // An open string is always the last error. Any errors before it are
+        // shown once the string is closed.
+        Err(errors) => errors.last().is_some_and(is_unterminated_string),
+    }
 }
 
 #[cfg(test)]
@@ -72,7 +75,20 @@ mod tests {
 
     #[test]
     fn lex_errors_are_finished() {
-        assert!(!needs_more_input("fn f() { \"abc"));
+        assert!(!needs_more_input(r#"fn f() { "\q""#));
+        assert!(!needs_more_input("fn f() { 'a"));
+    }
+
+    #[test]
+    fn open_strings_need_more() {
+        assert!(needs_more_input("s = \"abc"));
+        assert!(needs_more_input("s = \"abc\ndef"));
+        assert!(needs_more_input("s = \"line \\"));
+        // An earlier error waits until the string is closed.
+        assert!(needs_more_input("s = \"\\q\nabc"));
+        assert!(!needs_more_input("s = \"abc\ndef\""));
+        // A line break in the string doesn't close the `{`.
+        assert!(needs_more_input("fn f() {\n  s = \"a\nb\""));
     }
 
     #[test]
