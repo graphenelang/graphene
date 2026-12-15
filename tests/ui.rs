@@ -26,6 +26,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use bumpalo::Bump;
 use graphene::diagnostic::Diagnostic;
 use graphene::diagnostic::render::{Charset, Emitter};
 use graphene::lexer::Lexer;
@@ -37,10 +38,13 @@ use unicode_normalization::UnicodeNormalization;
 /// diagnostic.
 fn check(map: &SourceMap, id: FileId) -> Vec<Diagnostic> {
     let file = &map[id];
-    let mut lexer = Lexer::new(file);
-    match lexer.tokenize() {
-        Err(errors) => errors.clone(),
-        Ok(tokens) => Parser::new(file, tokens).parse().err().unwrap_or_default(),
+    let arena = Bump::new();
+    match Lexer::new(file, &arena).tokenize() {
+        Err(errors) => errors,
+        Ok(tokens) => Parser::new(file, tokens, &arena)
+            .parse()
+            .err()
+            .unwrap_or_default(),
     }
 }
 

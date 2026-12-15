@@ -15,12 +15,15 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use bumpalo::Bump;
+use bumpalo::collections::Vec as BumpVec;
 use unicode_categories::UnicodeCategories;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     diagnostic::{Diagnostic, codes},
     source::{SourceFile, Span},
+    symbol::{Symbol, sym},
     token::{Token, TokenType},
 };
 
@@ -35,7 +38,8 @@ pub struct Lexer<'a> {
     graphemes: Vec<(usize, &'a str)>,
     /// Index into `graphemes` of the next grapheme to read.
     pos: usize,
-    tokens: Vec<Token>,
+    /// Built in the arena, so they outlive the lexer.
+    tokens: BumpVec<'a, Token>,
     errors: Vec<Diagnostic>,
 }
 
@@ -53,16 +57,17 @@ fn first_char(grapheme: &str) -> char {
 }
 
 impl<'a> Lexer<'a> {
-    /// A lexer over `file`. Token spans are offsets in its source map.
+    /// A lexer over `file`, which puts its tokens in `arena`. Token spans are
+    /// offsets in the file's source map.
     #[must_use]
-    pub fn new(file: &'a SourceFile) -> Self {
+    pub fn new(file: &'a SourceFile, arena: &'a Bump) -> Self {
         Lexer {
             file,
             line_text: "",
             line_start: file.start(),
             graphemes: Vec::new(),
             pos: 0,
-            tokens: Vec::new(),
+            tokens: BumpVec::new_in(arena),
             errors: Vec::new(),
         }
     }
@@ -161,18 +166,19 @@ impl<'a> Lexer<'a> {
     }
 
     /// Adds a token that starts at `start` and ends at the next grapheme.
-    fn push(&mut self, token_type: TokenType, value: String, start: usize) {
+    fn push(&mut self, token_type: TokenType, value: Symbol, start: usize) {
         self.tokens
             .push(Token::new(token_type, value, Span::new(start, self.here())));
     }
 
-    /// Splits the source into tokens, ending with an `EOF` token.
+    /// Splits the source into tokens, ending with an `EOF` token. The tokens
+    /// live in the arena.
     ///
     /// # Errors
     ///
     /// Returns every diagnostic found, such as an unterminated string or an
     /// unknown escape, if there were any.
-    pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<Diagnostic>> {
+    pub fn tokenize(mut self) -> Result<&'a [Token], Vec<Diagnostic>> {
         let file = self.file;
         for line_text in file.text().split('\n') {
             self.line_text = line_text;
@@ -185,10 +191,10 @@ impl<'a> Lexer<'a> {
                     break;
                 };
                 match grapheme {
-                    "{" => self.push(TokenType::Lbrace, grapheme.to_owned(), start),
-                    "}" => self.push(TokenType::Rbrace, grapheme.to_owned(), start),
-                    "(" => self.push(TokenType::Lparen, grapheme.to_owned(), start),
-                    ")" => self.push(TokenType::Rparen, grapheme.to_owned(), start),
+                    "{" => self.push(TokenType::Lbrace, sym::LBRACE, start),
+                    "}" => self.push(TokenType::Rbrace, sym::RBRACE, start),
+                    "(" => self.push(TokenType::Lparen, sym::LPAREN, start),
+                    ")" => self.push(TokenType::Rparen, sym::RPAREN, start),
                     "'" => self.character(start),
                     "\"" => self.string(start),
                     _ => {
@@ -225,12 +231,12 @@ impl<'a> Lexer<'a> {
         if self.errors.is_empty() {
             self.tokens.push(Token::new(
                 TokenType::EOF,
-                String::new(),
+                sym::EMPTY,
                 Span::empty_at(file.end()),
             ));
-            Ok(&self.tokens)
+            Ok(self.tokens.into_bump_slice())
         } else {
-            Err(&self.errors)
+            Err(self.errors)
         }
     }
 
@@ -307,7 +313,7 @@ impl<'a> Lexer<'a> {
         } else {
             TokenType::Integer
         };
-        self.push(token_type, number, start);
+        self.push(token_type, Symbol::intern(&number), start);
     }
 
     /// A name or keyword; `first` is its first grapheme, already consumed.
@@ -317,31 +323,32 @@ impl<'a> Lexer<'a> {
             name.push_str(grapheme);
         }
 
-        let token_type = match name.as_str() {
-            "const" => TokenType::Const,
-            "entity" => TokenType::Entity,
-            "enum" => TokenType::Enum,
-            "system" => TokenType::System,
-            "fn" => TokenType::Fn,
-            "extern" => TokenType::Extern,
-            "decorator" => TokenType::Decorator,
-            "macro" => TokenType::Macro,
-            "for" => TokenType::For,
-            "in" => TokenType::In,
-            "break" => TokenType::Break,
-            "continue" => TokenType::Continue,
-            "constraint" => TokenType::Constraint,
-            "where" => TokenType::Where,
-            "while" => TokenType::While,
-            "match" => TokenType::Match,
-            "if" => TokenType::If,
-            "else" => TokenType::Else,
-            "elseif" => TokenType::ElseIf,
-            "true" => TokenType::True,
-            "false" => TokenType::False,
-            "null" => TokenType::Null,
-            "dyn" => TokenType::Dyn,
-            "mut" => TokenType::Mut,
+        let name = Symbol::intern(&name);
+        let token_type = match name {
+            sym::CONST => TokenType::Const,
+            sym::ENTITY => TokenType::Entity,
+            sym::ENUM => TokenType::Enum,
+            sym::SYSTEM => TokenType::System,
+            sym::FN => TokenType::Fn,
+            sym::EXTERN => TokenType::Extern,
+            sym::DECORATOR => TokenType::Decorator,
+            sym::MACRO => TokenType::Macro,
+            sym::FOR => TokenType::For,
+            sym::IN => TokenType::In,
+            sym::BREAK => TokenType::Break,
+            sym::CONTINUE => TokenType::Continue,
+            sym::CONSTRAINT => TokenType::Constraint,
+            sym::WHERE => TokenType::Where,
+            sym::WHILE => TokenType::While,
+            sym::MATCH => TokenType::Match,
+            sym::IF => TokenType::If,
+            sym::ELSE => TokenType::Else,
+            sym::ELSEIF => TokenType::ElseIf,
+            sym::TRUE => TokenType::True,
+            sym::FALSE => TokenType::False,
+            sym::NULL => TokenType::Null,
+            sym::DYN => TokenType::Dyn,
+            sym::MUT => TokenType::Mut,
             _ => TokenType::Name,
         };
 
@@ -357,16 +364,17 @@ impl<'a> Lexer<'a> {
             return;
         }
 
+        let operator = Symbol::intern(operator);
         let token_type = match operator {
-            "=" => TokenType::Equal,
-            ":" => TokenType::Colon,
-            "," => TokenType::Comma,
-            "." => TokenType::Dot,
-            "@" => TokenType::At,
+            sym::EQUAL => TokenType::Equal,
+            sym::COLON => TokenType::Colon,
+            sym::COMMA => TokenType::Comma,
+            sym::DOT => TokenType::Dot,
+            sym::AT => TokenType::At,
             _ => TokenType::Operator,
         };
 
-        self.push(token_type, operator.to_owned(), start);
+        self.push(token_type, operator, start);
     }
 
     /// An escape sequence starting at the next grapheme, a `\\`. Returns
@@ -492,7 +500,7 @@ impl<'a> Lexer<'a> {
             );
         }
 
-        self.push(TokenType::Char, char_value, start);
+        self.push(TokenType::Char, Symbol::intern(&char_value), start);
     }
 
     /// A string literal; the opening `"` at `start` is already consumed.
@@ -519,7 +527,7 @@ impl<'a> Lexer<'a> {
 
         self.next(); // consume the closing "
 
-        self.push(TokenType::String, string_value, start);
+        self.push(TokenType::String, Symbol::intern(&string_value), start);
     }
 }
 
@@ -538,13 +546,20 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         tokens
             .iter()
             .map(|token| {
                 let at = file.location(token.span.start);
-                (token.token_type, token.value.clone(), at.line, at.column)
+                (
+                    token.token_type,
+                    token.value.to_string(),
+                    at.line,
+                    at.column,
+                )
             })
             .collect()
     }
@@ -558,8 +573,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", "x = \"a\\n\" 1.5e3 漢字");
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         let texts: Vec<&str> = tokens
             .iter()
             .map(|token| file.slice(token.span).expect("span should be in the file"))
@@ -621,8 +638,10 @@ const z = 1e10
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let errors = lexer.tokenize().expect_err("source should not lex");
+        let arena = Bump::new();
+        let errors = Lexer::new(file, &arena)
+            .tokenize()
+            .expect_err("source should not lex");
         errors
             .iter()
             .map(|e| {

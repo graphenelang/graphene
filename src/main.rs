@@ -19,6 +19,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bumpalo::Bump;
 use clap::{Parser, ValueEnum};
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -34,6 +35,7 @@ use graphene::diagnostic::codes::Code;
 use graphene::diagnostic::render::{Charset, Emitter};
 use graphene::repl::needs_more_input;
 use graphene::source::{FileId, SourceMap, Span};
+use graphene::symbol::Symbol;
 use graphene::token::{Token, TokenType};
 
 #[derive(Parser)]
@@ -129,16 +131,19 @@ fn build(map: &SourceMap, id: FileId, implicit_function: Option<&str>, emitter: 
     let function_name = implicit_function.map(|name| {
         Token::new(
             TokenType::Name,
-            name.to_owned(),
+            Symbol::intern(name),
             Span::empty_at(file.start()),
         )
     });
-    let mut lexer = graphene::lexer::Lexer::new(file);
-    let errors = match lexer.tokenize() {
-        Err(errors) => errors.clone(),
+    // Holds the tokens and syntax tree, freed when this returns. A REPL entry
+    // gets a fresh arena too, since nothing it builds is used by a later one
+    // yet.
+    let arena = Bump::new();
+    let errors = match graphene::lexer::Lexer::new(file, &arena).tokenize() {
+        Err(errors) => errors,
         Ok(tokens) => {
             println!("tokens: {tokens:?}");
-            let parser = graphene::parser::Parser::new(file, tokens);
+            let parser = graphene::parser::Parser::new(file, tokens, &arena);
             let result = match &function_name {
                 Some(name) => parser.parse_body(name),
                 None => parser.parse(),

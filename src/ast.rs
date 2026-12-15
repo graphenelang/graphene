@@ -22,37 +22,36 @@
 //! the span and a `…Kind` enum holding the rest. A node the source leaves
 //! implicit, such as an omitted return type, has an empty span where it would
 //! have been written.
+//!
+//! The parser allocates every node in an arena, which also holds the tokens,
+//! so `'a` is the arena's lifetime. Children are `&'a` references and lists
+//! are `&'a` slices, all freed at once with the arena. The arena never runs
+//! `Drop`, so no node may own heap memory; the checks at the end of this
+//! file enforce that.
 
 use std::fmt;
 
 use crate::source::Span;
 use crate::token::Token;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Program<'a> {
-    pub pragmas: Vec<Pragma<'a>>,
-    pub declarations: Vec<Declaration<'a>>,
-}
-
-impl Program<'_> {
-    /// An empty program.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub pragmas: &'a [Pragma<'a>],
+    pub declarations: &'a [Declaration<'a>],
 }
 
 #[derive(Debug, Clone)]
 pub struct Pragma<'a> {
     pub name: &'a Token,
-    pub arguments: Vec<&'a Token>,
+    /// The tokens between the parentheses, as written.
+    pub arguments: &'a [Token],
     /// From the `@@` through the arguments.
     pub span: Span,
 }
 
 impl<'a> Pragma<'a> {
     #[must_use]
-    pub fn new(name: &'a Token, arguments: Vec<&'a Token>, span: Span) -> Self {
+    pub fn new(name: &'a Token, arguments: &'a [Token], span: Span) -> Self {
         Pragma {
             name,
             arguments,
@@ -72,47 +71,47 @@ pub struct Declaration<'a> {
 #[derive(Debug, Clone)]
 pub enum DeclarationKind<'a> {
     Entity {
-        decorators: Vec<Decorator<'a>>,
+        decorators: &'a [Decorator<'a>],
         entity: EntityDeclaration<'a>,
     },
     System {
-        decorators: Vec<Decorator<'a>>,
+        decorators: &'a [Decorator<'a>],
         name: &'a Token,
-        generics: Vec<Generic<'a>>,
-        parameters: Vec<(&'a Token, Type<'a>)>,
+        generics: &'a [Generic<'a>],
+        parameters: &'a [(&'a Token, Type<'a>)],
         /// The `where` clause.
-        requirements: Vec<Requirement<'a>>,
-        body: Vec<Expression<'a>>,
+        requirements: &'a [Requirement<'a>],
+        body: &'a [Expression<'a>],
     },
     Function {
-        decorators: Vec<Decorator<'a>>,
+        decorators: &'a [Decorator<'a>],
         name: FunctionName<'a>,
-        generics: Vec<Generic<'a>>,
-        parameters: Vec<(&'a Token, Type<'a>)>,
+        generics: &'a [Generic<'a>],
+        parameters: &'a [(&'a Token, Type<'a>)],
         return_type: Type<'a>,
         /// The `where` clause.
-        requirements: Vec<Requirement<'a>>,
-        body: Vec<Expression<'a>>,
+        requirements: &'a [Requirement<'a>],
+        body: &'a [Expression<'a>],
     },
     /// A named group of requirements.
     Constraint {
-        decorators: Vec<Decorator<'a>>,
+        decorators: &'a [Decorator<'a>],
         name: &'a Token,
-        generics: Vec<Generic<'a>>,
-        requirements: Vec<Requirement<'a>>,
+        generics: &'a [Generic<'a>],
+        requirements: &'a [Requirement<'a>],
     },
     Extern {
         name: &'a Token,
-        parameters: Vec<(&'a Token, Type<'a>)>,
+        parameters: &'a [(&'a Token, Type<'a>)],
         return_type: Type<'a>,
     },
     Decorator {
         name: &'a Token,
-        body: Vec<Expression<'a>>,
+        body: &'a [Expression<'a>],
     },
     Macro {
         name: &'a Token,
-        body: Vec<Expression<'a>>,
+        body: &'a [Expression<'a>],
     },
 }
 
@@ -138,14 +137,16 @@ impl FunctionName<'_> {
 impl fmt::Display for FunctionName<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            FunctionName::Name(token) => f.write_str(&token.value),
+            FunctionName::Name(token) => f.write_str(token.value.as_str()),
             FunctionName::Operator(tokens) => write_tokens(f, tokens),
         }
     }
 }
 
 fn write_tokens(f: &mut fmt::Formatter, tokens: &[Token]) -> fmt::Result {
-    tokens.iter().try_for_each(|t| f.write_str(&t.value))
+    tokens
+        .iter()
+        .try_for_each(|t| f.write_str(t.value.as_str()))
 }
 
 /// The span from the first of `tokens` to the last. Operators always have at
@@ -162,7 +163,7 @@ pub struct Generic<'a> {
     pub name: &'a Token,
     /// `T: A + B<S>`, which is short for `where A<T>, B<T, S>`. The arguments
     /// here are as written, without the leading `T`.
-    pub constraints: Vec<Constraint<'a>>,
+    pub constraints: &'a [Constraint<'a>],
     pub span: Span,
 }
 
@@ -170,7 +171,7 @@ pub struct Generic<'a> {
 #[derive(Debug, Clone)]
 pub struct Constraint<'a> {
     pub name: &'a Token,
-    pub arguments: Vec<Type<'a>>,
+    pub arguments: &'a [Type<'a>],
     pub span: Span,
 }
 
@@ -186,9 +187,9 @@ pub struct Requirement<'a> {
 pub enum RequirementKind<'a> {
     /// A function that must exist, e.g. `fn <(T, T) -> Bool`.
     Function {
-        decorators: Vec<Decorator<'a>>,
+        decorators: &'a [Decorator<'a>],
         name: FunctionName<'a>,
-        parameters: Vec<Type<'a>>,
+        parameters: &'a [Type<'a>],
         return_type: Type<'a>,
     },
     /// A field that must exist, e.g. `T.x: Int`.
@@ -213,29 +214,29 @@ pub enum EntityDeclaration<'a> {
     Entity {
         storage_type: StorageType,
         name: &'a Token,
-        component_initializers: Vec<ComponentInitializer<'a>>,
+        component_initializers: &'a [ComponentInitializer<'a>],
     },
     Component {
         name: &'a Token,
-        generics: Vec<Generic<'a>>,
+        generics: &'a [Generic<'a>],
         /// The `where` clause. Code that mentions the component can rely on
         /// these, and on its generics' constraints, without listing them.
-        requirements: Vec<Requirement<'a>>,
-        field_declarations: Vec<FieldDeclaration<'a>>,
+        requirements: &'a [Requirement<'a>],
+        field_declarations: &'a [FieldDeclaration<'a>],
     },
     Enum {
         name: &'a Token,
-        generics: Vec<Generic<'a>>,
+        generics: &'a [Generic<'a>],
         /// The `where` clause, implied in the same way as a component's.
-        requirements: Vec<Requirement<'a>>,
-        variants: Vec<VariantDeclaration<'a>>,
+        requirements: &'a [Requirement<'a>],
+        variants: &'a [VariantDeclaration<'a>],
     },
 }
 
 #[derive(Debug, Clone)]
 pub struct ComponentInitializer<'a> {
     pub component: Type<'a>,
-    pub fields: Vec<(Option<&'a Token>, Expression<'a>)>,
+    pub fields: &'a [(Option<&'a Token>, Expression<'a>)],
     pub span: Span,
 }
 
@@ -251,9 +252,8 @@ pub struct FieldDeclaration<'a> {
 
 #[derive(Debug, Clone)]
 pub enum FieldDefault<'a> {
-    /// `x: Int = 0`. An initializer may still set the field. Boxed, since an
-    /// expression is much larger than `OnInit`.
-    Value(Box<Expression<'a>>),
+    /// `x: Int = 0`. An initializer may still set the field.
+    Value(&'a Expression<'a>),
     /// `handle: OsHandle = onInit`. The component's onInit systems set the
     /// field, and initializers can't. `onInit` isn't a keyword, since it's
     /// also the decorator that marks those systems; it only means this
@@ -264,21 +264,22 @@ pub enum FieldDefault<'a> {
 #[derive(Debug, Clone)]
 pub enum VariantDeclaration<'a> {
     Basic(&'a Token),
-    Tuple(&'a Token, Vec<Type<'a>>),
-    Struct(&'a Token, Vec<(&'a Token, Type<'a>)>),
+    Tuple(&'a Token, &'a [Type<'a>]),
+    Struct(&'a Token, &'a [(&'a Token, Type<'a>)]),
 }
 
 #[derive(Debug, Clone)]
 pub struct Decorator<'a> {
     pub name: &'a Token,
-    pub arguments: Vec<&'a Token>,
+    /// The tokens between the parentheses, as written.
+    pub arguments: &'a [Token],
     /// From the `@` through the arguments.
     pub span: Span,
 }
 
 impl<'a> Decorator<'a> {
     #[must_use]
-    pub fn new(name: &'a Token, arguments: Vec<&'a Token>, span: Span) -> Self {
+    pub fn new(name: &'a Token, arguments: &'a [Token], span: Span) -> Self {
         Decorator {
             name,
             arguments,
@@ -295,14 +296,14 @@ pub struct Type<'a> {
 
 #[derive(Debug, Clone)]
 pub enum TypeKind<'a> {
-    Tuple(Vec<Type<'a>>),
-    Array(Box<Type<'a>>, &'a Token), // Token is the size of the array
-    Slice(Box<Type<'a>>),
-    Pointer(Box<Type<'a>>),
-    Option(Box<Type<'a>>),
-    Map(Box<Type<'a>>, Box<Type<'a>>),
-    Set(Box<Type<'a>>),
-    Entity(&'a Token, Vec<Type<'a>>),
+    Tuple(&'a [Type<'a>]),
+    Array(&'a Type<'a>, &'a Token), // Token is the size of the array
+    Slice(&'a Type<'a>),
+    Pointer(&'a Type<'a>),
+    Option(&'a Type<'a>),
+    Map(&'a Type<'a>, &'a Type<'a>),
+    Set(&'a Type<'a>),
+    Entity(&'a Token, &'a [Type<'a>]),
 }
 
 #[derive(Debug, Clone)]
@@ -314,64 +315,64 @@ pub struct Expression<'a> {
 #[derive(Debug, Clone)]
 pub enum ExpressionKind<'a> {
     Declaration(Declaration<'a>),
-    Drop(Box<Expression<'a>>),
-    Add(Box<Expression<'a>>, ComponentInitializer<'a>),
-    Remove(Box<Expression<'a>>, ComponentInitializer<'a>),
+    Drop(&'a Expression<'a>),
+    Add(&'a Expression<'a>, ComponentInitializer<'a>),
+    Remove(&'a Expression<'a>, ComponentInitializer<'a>),
     For {
         variable: &'a Token,
-        iterable: Box<Expression<'a>>,
-        body: Vec<Expression<'a>>,
+        iterable: &'a Expression<'a>,
+        body: &'a [Expression<'a>],
     },
-    Break(Option<Box<Expression<'a>>>),
+    Break(Option<&'a Expression<'a>>),
     Continue,
     While {
-        condition: Box<Expression<'a>>,
-        body: Vec<Expression<'a>>,
-        else_body: Option<Vec<Expression<'a>>>,
+        condition: &'a Expression<'a>,
+        body: &'a [Expression<'a>],
+        else_body: Option<&'a [Expression<'a>]>,
     },
     Match {
-        expression: Box<Expression<'a>>,
-        cases: Vec<MatchArm<'a>>,
+        expression: &'a Expression<'a>,
+        cases: &'a [MatchArm<'a>],
     },
     If {
-        condition: Box<Expression<'a>>,
-        body: Vec<Expression<'a>>,
-        else_ifs: Vec<ElseIf<'a>>,
-        else_body: Option<Vec<Expression<'a>>>,
+        condition: &'a Expression<'a>,
+        body: &'a [Expression<'a>],
+        else_ifs: &'a [ElseIf<'a>],
+        else_body: Option<&'a [Expression<'a>]>,
     },
     /// `where Ordered<T> { ... } else where ... { ... } else { ... }`: runs
     /// the first branch whose requirements hold, chosen at instantiation.
     /// Each branch is checked with its requirements added.
     Specialize {
-        branches: Vec<SpecializeBranch<'a>>,
-        else_body: Option<Vec<Expression<'a>>>,
+        branches: &'a [SpecializeBranch<'a>],
+        else_body: Option<&'a [Expression<'a>]>,
     },
     Assignment {
-        lhs: Box<Expression<'a>>,
-        rhs: Box<Expression<'a>>,
+        lhs: &'a Expression<'a>,
+        rhs: &'a Expression<'a>,
     },
     /// An operator expression with precedence not yet applied. The secondary
     /// parser resolves precedence and pairs enclosing operators.
-    Operators(Vec<OperatorItem<'a>>),
-    Reference(Box<Expression<'a>>),
-    Dereference(Box<Expression<'a>>),
+    Operators(&'a [OperatorItem<'a>]),
+    Reference(&'a Expression<'a>),
+    Dereference(&'a Expression<'a>),
     /// A call of any expression: `f(x)`, `obj.method(x)`, `f()()`.
     Call {
-        callee: Box<Expression<'a>>,
-        arguments: Vec<Expression<'a>>,
+        callee: &'a Expression<'a>,
+        arguments: &'a [Expression<'a>],
     },
     MacroCall {
         name: &'a Token,
-        arguments: Vec<&'a Token>,
+        arguments: &'a [Token],
     },
     Literal(&'a Token),
-    ArrayLiteral(Vec<Expression<'a>>),
-    TupleLiteral(Vec<Expression<'a>>),
-    MapLiteral(Vec<(Expression<'a>, Expression<'a>)>),
-    SetLiteral(Vec<Expression<'a>>),
+    ArrayLiteral(&'a [Expression<'a>]),
+    TupleLiteral(&'a [Expression<'a>]),
+    MapLiteral(&'a [(Expression<'a>, Expression<'a>)]),
+    SetLiteral(&'a [Expression<'a>]),
     Variable(&'a Token),
     FieldAccess {
-        base: Box<Expression<'a>>,
+        base: &'a Expression<'a>,
         field: &'a Token,
     },
 }
@@ -380,15 +381,15 @@ pub enum ExpressionKind<'a> {
 #[derive(Debug, Clone)]
 pub struct ElseIf<'a> {
     pub condition: Expression<'a>,
-    pub body: Vec<Expression<'a>>,
+    pub body: &'a [Expression<'a>],
     pub span: Span,
 }
 
 /// One `where` or `else where` branch of a `Specialize`.
 #[derive(Debug, Clone)]
 pub struct SpecializeBranch<'a> {
-    pub requirements: Vec<Requirement<'a>>,
-    pub body: Vec<Expression<'a>>,
+    pub requirements: &'a [Requirement<'a>],
+    pub body: &'a [Expression<'a>],
     pub span: Span,
 }
 
@@ -437,7 +438,7 @@ impl fmt::Display for Operator<'_> {
 #[derive(Debug, Clone)]
 pub struct MatchArm<'a> {
     pub pattern: Pattern<'a>,
-    pub body: Vec<Expression<'a>>,
+    pub body: &'a [Expression<'a>],
     pub span: Span,
 }
 
@@ -453,19 +454,32 @@ pub enum PatternKind<'a> {
     Literal(&'a Token),
     Binding {
         name: &'a Token,
-        pattern: Box<Pattern<'a>>,
+        pattern: &'a Pattern<'a>,
     },
     Enum {
         name: &'a Token,
-        arguments: Vec<Pattern<'a>>,
+        arguments: &'a [Pattern<'a>],
     },
-    Tuple(Vec<Pattern<'a>>),
-    Entity(&'a Token, Vec<(&'a Token, Pattern<'a>)>),
-    Array(Vec<Pattern<'a>>),
-    Map(Vec<(Pattern<'a>, Pattern<'a>)>),
-    Set(Vec<Pattern<'a>>),
+    Tuple(&'a [Pattern<'a>]),
+    Entity(&'a Token, &'a [(&'a Token, Pattern<'a>)]),
+    Array(&'a [Pattern<'a>]),
+    Map(&'a [(Pattern<'a>, Pattern<'a>)]),
+    Set(&'a [Pattern<'a>]),
     Guarded {
-        pattern: Box<Pattern<'a>>,
-        guard: Box<Expression<'a>>,
+        pattern: &'a Pattern<'a>,
+        guard: &'a Expression<'a>,
     },
 }
+
+// The arena never runs `Drop`, so a node that owned heap memory, such as a
+// `String` or `Vec`, would leak it. These fail the build if one does.
+const _: () = {
+    use std::mem::needs_drop;
+    assert!(!needs_drop::<Token>());
+    assert!(!needs_drop::<Program<'static>>());
+    assert!(!needs_drop::<Declaration<'static>>());
+    assert!(!needs_drop::<Requirement<'static>>());
+    assert!(!needs_drop::<Type<'static>>());
+    assert!(!needs_drop::<Expression<'static>>());
+    assert!(!needs_drop::<Pattern<'static>>());
+};
