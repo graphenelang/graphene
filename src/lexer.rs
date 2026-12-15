@@ -15,6 +15,8 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use bumpalo::Bump;
+use bumpalo::collections::Vec as BumpVec;
 use unicode_categories::UnicodeCategories;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,7 +38,8 @@ pub struct Lexer<'a> {
     graphemes: Vec<(usize, &'a str)>,
     /// Index into `graphemes` of the next grapheme to read.
     pos: usize,
-    tokens: Vec<Token>,
+    /// Built in the arena, so they outlive the lexer.
+    tokens: BumpVec<'a, Token>,
     errors: Vec<Diagnostic>,
 }
 
@@ -54,16 +57,17 @@ fn first_char(grapheme: &str) -> char {
 }
 
 impl<'a> Lexer<'a> {
-    /// A lexer over `file`. Token spans are offsets in its source map.
+    /// A lexer over `file`, which puts its tokens in `arena`. Token spans are
+    /// offsets in the file's source map.
     #[must_use]
-    pub fn new(file: &'a SourceFile) -> Self {
+    pub fn new(file: &'a SourceFile, arena: &'a Bump) -> Self {
         Lexer {
             file,
             line_text: "",
             line_start: file.start(),
             graphemes: Vec::new(),
             pos: 0,
-            tokens: Vec::new(),
+            tokens: BumpVec::new_in(arena),
             errors: Vec::new(),
         }
     }
@@ -167,13 +171,14 @@ impl<'a> Lexer<'a> {
             .push(Token::new(token_type, value, Span::new(start, self.here())));
     }
 
-    /// Splits the source into tokens, ending with an `EOF` token.
+    /// Splits the source into tokens, ending with an `EOF` token. The tokens
+    /// live in the arena.
     ///
     /// # Errors
     ///
     /// Returns every diagnostic found, such as an unterminated string or an
     /// unknown escape, if there were any.
-    pub fn tokenize(&mut self) -> Result<&Vec<Token>, &Vec<Diagnostic>> {
+    pub fn tokenize(mut self) -> Result<&'a [Token], Vec<Diagnostic>> {
         let file = self.file;
         for line_text in file.text().split('\n') {
             self.line_text = line_text;
@@ -229,9 +234,9 @@ impl<'a> Lexer<'a> {
                 sym::EMPTY,
                 Span::empty_at(file.end()),
             ));
-            Ok(&self.tokens)
+            Ok(self.tokens.into_bump_slice())
         } else {
-            Err(&self.errors)
+            Err(self.errors)
         }
     }
 
@@ -541,8 +546,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         tokens
             .iter()
             .map(|token| {
@@ -566,8 +573,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", "x = \"a\\n\" 1.5e3 漢字");
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         let texts: Vec<&str> = tokens
             .iter()
             .map(|token| file.slice(token.span).expect("span should be in the file"))
@@ -629,8 +638,10 @@ const z = 1e10
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let errors = lexer.tokenize().expect_err("source should not lex");
+        let arena = Bump::new();
+        let errors = Lexer::new(file, &arena)
+            .tokenize()
+            .expect_err("source should not lex");
         errors
             .iter()
             .map(|e| {

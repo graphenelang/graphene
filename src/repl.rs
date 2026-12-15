@@ -17,6 +17,8 @@
 
 //! Support for the interactive session.
 
+use bumpalo::Bump;
+
 use crate::lexer::Lexer;
 use crate::parser::unclosed_delimiters;
 use crate::source::SourceMap;
@@ -31,8 +33,8 @@ use crate::source::SourceMap;
 pub fn needs_more_input(text: &str) -> bool {
     let mut map = SourceMap::new();
     let id = map.add_file("<input>", text);
-    let mut lexer = Lexer::new(&map[id]);
-    lexer
+    let arena = Bump::new();
+    Lexer::new(&map[id], &arena)
         .tokenize()
         .is_ok_and(|tokens| !unclosed_delimiters(tokens).is_empty())
 }

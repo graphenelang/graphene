@@ -19,6 +19,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bumpalo::Bump;
 use clap::{Parser, ValueEnum};
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -134,9 +135,9 @@ fn build(map: &SourceMap, id: FileId, implicit_function: Option<&str>, emitter: 
             Span::empty_at(file.start()),
         )
     });
-    let mut lexer = graphene::lexer::Lexer::new(file);
-    let errors = match lexer.tokenize() {
-        Err(errors) => errors.clone(),
+    let arena = Bump::new();
+    let errors = match graphene::lexer::Lexer::new(file, &arena).tokenize() {
+        Err(errors) => errors,
         Ok(tokens) => {
             println!("tokens: {tokens:?}");
             let parser = graphene::parser::Parser::new(file, tokens);

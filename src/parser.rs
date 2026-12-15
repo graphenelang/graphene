@@ -1387,6 +1387,8 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
+    use bumpalo::Bump;
+
     use super::*;
     use crate::lexer::Lexer;
     use crate::source::{Location, SourceMap};
@@ -1399,8 +1401,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", format!("fn f() {{\n{body}\n}}"));
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         match Parser::new(file, tokens).parse() {
             Ok(program) => match program.declarations.as_slice() {
                 [
@@ -1518,8 +1522,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         let program = Parser::new(file, tokens)
             .parse()
             .expect("source should parse");
@@ -1574,8 +1580,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         match Parser::new(file, tokens).parse() {
             Ok(program) => Ok(program
                 .declarations
@@ -1607,8 +1615,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         Parser::new(file, tokens)
             .parse()
             .expect_err("source should not parse")
@@ -1712,8 +1722,10 @@ mod tests {
             let mut map = SourceMap::new();
             let id = map.add_file("test", source);
             let file = &map[id];
-            let mut lexer = Lexer::new(file);
-            let tokens = lexer.tokenize().expect("source should lex");
+            let arena = Bump::new();
+            let tokens = Lexer::new(file, &arena)
+                .tokenize()
+                .expect("source should lex");
             let mut parser = Parser::new(file, tokens);
             let result = parser.list(sym::GT, sym::PLUS, trailing, |p| {
                 p.consume(TokenType::Name, "expected name")
@@ -1753,8 +1765,10 @@ mod tests {
             let mut map = SourceMap::new();
             let id = map.add_file("test", source);
             let file = &map[id];
-            let mut lexer = Lexer::new(file);
-            let tokens = lexer.tokenize().expect("source should lex");
+            let arena = Bump::new();
+            let tokens = Lexer::new(file, &arena)
+                .tokenize()
+                .expect("source should lex");
             let mut parser = Parser::new(file, tokens);
             let result =
                 parser.separated(sym::PLUS, |p| p.consume(TokenType::Name, "expected name"));
@@ -1795,8 +1809,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         match Parser::new(file, tokens).parse() {
             Ok(program) => match &program.declarations[..] {
                 [
@@ -1916,8 +1932,10 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add_file("test", source);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         let render_constraint = |c: &Constraint| {
             if c.arguments.is_empty() {
                 c.name.value.to_string()
@@ -2020,8 +2038,10 @@ mod tests {
         let id = map.add_file("test", source);
         let name = entry_name(&map);
         let file = &map[id];
-        let mut lexer = Lexer::new(file);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
         let program = Parser::new(file, tokens)
             .parse_body(&name)
             .map_err(|errors| errors.into_iter().map(|e| e.message).collect::<Vec<_>>())?;
@@ -2096,8 +2116,10 @@ mod tests {
     fn unclosed_delimiters_skip_square_brackets() {
         let mut map = SourceMap::new();
         let id = map.add_file("test", "fn [(a: Int) { (b [");
-        let mut lexer = Lexer::new(&map[id]);
-        let tokens = lexer.tokenize().expect("source should lex");
+        let arena = Bump::new();
+        let tokens = Lexer::new(&map[id], &arena)
+            .tokenize()
+            .expect("source should lex");
         let open: Vec<&str> = unclosed_delimiters(tokens)
             .into_iter()
             .map(|token| token.value.as_str())
