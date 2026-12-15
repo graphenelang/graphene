@@ -13,6 +13,6 @@ error[E0005]: unterminated character literal
   │         ┬━ expected `'`
   │         └─ character starts here
   │
-  = note: literals can't span lines; use `\n` for a line break
+  = note: character literals can't span lines
 
 error: aborting due to 2 previous errors

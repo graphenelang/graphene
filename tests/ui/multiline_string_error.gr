@@ -1,0 +1,4 @@
+fn f() {
+    "roses are red,
+    violets are blue" = 1
+}

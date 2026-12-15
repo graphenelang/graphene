@@ -47,6 +47,19 @@ fn is_operator_char(c: char) -> bool {
     c.is_symbol() || c.is_punctuation()
 }
 
+const UNTERMINATED_STRING: &str = "unterminated string literal";
+const UNTERMINATED_CHARACTER: &str = "unterminated character literal";
+
+/// True if `diagnostic` reports a string literal that reached the end of
+/// the file without its closing `"`. More text could still close it, so the
+/// REPL waits for more lines. It is always the last diagnostic, since the
+/// string takes in the rest of the file.
+#[must_use]
+pub fn is_unterminated_string(diagnostic: &Diagnostic) -> bool {
+    diagnostic.code == Some(codes::UNTERMINATED_LITERAL)
+        && diagnostic.message == UNTERMINATED_STRING
+}
+
 /// True if `grapheme` ends a line. A `\r\n` pair is a single grapheme.
 fn is_line_break(grapheme: &str) -> bool {
     grapheme == "\n" || grapheme == "\r\n"
@@ -75,7 +88,14 @@ impl<'a> Lexer<'a> {
 
     /// The next grapheme, without consuming it.
     fn peek(&self) -> Option<&'a str> {
-        self.graphemes.get(self.pos).map(|&(_, grapheme)| grapheme)
+        self.peek_nth(0)
+    }
+
+    /// The grapheme `n` places past the next one, without consuming anything.
+    fn peek_nth(&self, n: usize) -> Option<&'a str> {
+        self.graphemes
+            .get(self.pos + n)
+            .map(|&(_, grapheme)| grapheme)
     }
 
     /// Consumes and returns the next grapheme.
@@ -153,16 +173,30 @@ impl<'a> Lexer<'a> {
         );
     }
 
-    /// An unterminated-literal error: the line ended before the closing
-    /// `quote` of the literal that opened at `start`.
-    fn unterminated(&mut self, start: usize, quote: &str, kind: &str) {
-        let opening = Span::new(start, start + quote.len());
+    /// An unterminated character literal, which opened at `start` and
+    /// reached the end of its line.
+    fn unterminated_character(&mut self, start: usize) {
         self.emit(
-            Diagnostic::error(format!("unterminated {kind} literal"))
+            Diagnostic::error(UNTERMINATED_CHARACTER)
                 .code(codes::UNTERMINATED_LITERAL)
-                .primary(Span::empty_at(self.here()), format!("expected `{quote}`"))
-                .secondary(opening, format!("{kind} starts here"))
-                .note("literals can't span lines; use `\\n` for a line break"),
+                .primary(Span::empty_at(self.here()), "expected `'`")
+                .secondary(Span::new(start, start + 1), "character starts here")
+                .note("character literals can't span lines"),
+        );
+    }
+
+    /// An unterminated string literal, which opened at `start` and reached
+    /// the end of the file. The error points at the opening quote, since the
+    /// end of the file may be far from the mistake.
+    fn unterminated_string(&mut self, start: usize) {
+        self.emit(
+            Diagnostic::error(UNTERMINATED_STRING)
+                .code(codes::UNTERMINATED_LITERAL)
+                .primary(Span::new(start, start + 1), "this string is never closed")
+                .secondary(
+                    Span::empty_at(self.here()),
+                    "the file ends here, without a closing `\"`",
+                ),
         );
     }
 
@@ -453,7 +487,7 @@ impl<'a> Lexer<'a> {
     /// A character literal; the opening `'` at `start` is already consumed.
     fn character(&mut self, start: usize) {
         if self.at_line_end() {
-            self.unterminated(start, "'", "character");
+            self.unterminated_character(start);
             return;
         }
         let mut char_value = String::with_capacity(1);
@@ -479,7 +513,7 @@ impl<'a> Lexer<'a> {
         }
 
         if self.peek() != Some("'") {
-            self.unterminated(start, "'", "character");
+            self.unterminated_character(start);
             return;
         }
 
@@ -500,25 +534,42 @@ impl<'a> Lexer<'a> {
     }
 
     /// A string literal; the opening `"` at `start` is already consumed.
+    ///
+    /// A string may span lines, and its line breaks are part of its value.
+    /// As in Rust, a `\` just before a line break joins the lines: the break
+    /// and the whitespace after it are skipped.
     fn string(&mut self, start: usize) {
         let mut string_value = String::with_capacity(16);
-        while let Some(grapheme) = self.peek().filter(|&g| !is_line_break(g)) {
-            if grapheme == "\\" {
-                match self.escape() {
-                    Some(c) => string_value.push(c),
-                    None if self.at_line_end() => return,
-                    None => {}
+        while let Some(grapheme) = self.peek() {
+            match grapheme {
+                "\"" => break,
+                // At the end of the file, more text could still follow the
+                // `\`, so the string is only unterminated.
+                "\\" if self.peek_nth(1).is_none_or(is_line_break) => {
+                    self.next(); // the backslash
+                    while self.next_if(char::is_whitespace).is_some() {}
                 }
-            } else if grapheme == "\"" {
-                break;
-            } else {
-                string_value.push_str(grapheme);
-                self.next();
+                "\\" => {
+                    // An invalid escape is already reported; keep going to
+                    // the closing ".
+                    if let Some(c) = self.escape() {
+                        string_value.push(c);
+                    }
+                }
+                _ => {
+                    // The value doesn't depend on the file's line endings.
+                    if grapheme == "\r\n" {
+                        string_value.push('\n');
+                    } else {
+                        string_value.push_str(grapheme);
+                    }
+                    self.next();
+                }
             }
         }
 
         if self.peek() != Some("\"") {
-            self.unterminated(start, "\"", "string");
+            self.unterminated_string(start);
             return;
         }
 
@@ -662,8 +713,11 @@ const z = 1e10
         assert_eq!(errors(r"c = '\q'"), invalid(6));
         assert_eq!(errors(r#"s = "a\qb""#), invalid(7));
         assert_eq!(
-            errors(r#"s = "a\"#),
-            vec![(7, r"expected a character after `\`".to_owned())]
+            errors(r#"s = "\q"#),
+            vec![
+                (6, r"unknown escape sequence `\q`".to_owned()),
+                (5, "unterminated string literal".to_owned()),
+            ]
         );
     }
 
@@ -688,21 +742,73 @@ const z = 1e10
     }
 
     #[test]
-    fn literals_stop_at_a_line_break() {
+    fn characters_stop_at_a_line_break() {
         // The quote on the next line doesn't close the literal; it opens
         // another.
-        let unterminated = |kind| {
-            vec![
-                (7, format!("unterminated {kind} literal")),
-                (2, format!("unterminated {kind} literal")),
-            ]
-        };
-        assert_eq!(errors("s = \"a\n\""), unterminated("string"));
-        assert_eq!(errors("c = 'a\n'"), unterminated("character"));
+        let unterminated = "unterminated character literal".to_owned();
+        assert_eq!(
+            errors("c = 'a\n'"),
+            vec![(7, unterminated.clone()), (2, unterminated)]
+        );
         assert_eq!(
             errors("c = '\\\nx"),
             vec![(6, r"expected a character after `\`".to_owned())]
         );
+    }
+
+    #[test]
+    fn strings_span_lines() {
+        let expected_output = vec![
+            token(TokenType::Name, "s", 1, 1),
+            token(TokenType::Equal, "=", 1, 3),
+            token(TokenType::String, "a\n  b", 1, 5),
+            token(TokenType::Name, "x", 3, 1),
+            token(TokenType::EOF, "", 3, 2),
+        ];
+        assert_eq!(lex("s = \"a\n  b\"\nx"), expected_output);
+
+        // The token's span covers every line of the string.
+        let mut map = SourceMap::new();
+        let id = map.add_file("test", "\"a\nb\" x");
+        let file = &map[id];
+        let arena = Bump::new();
+        let tokens = Lexer::new(file, &arena)
+            .tokenize()
+            .expect("source should lex");
+        assert_eq!(file.slice(tokens[0].span), Some("\"a\nb\""));
+    }
+
+    #[test]
+    fn crlf_in_a_string_is_lf() {
+        assert_eq!(lex("\"a\r\nb\"")[0].1, "a\nb");
+    }
+
+    #[test]
+    fn backslash_joins_lines_in_a_string() {
+        let value = |source| lex(source)[0].1.clone();
+        assert_eq!(value("\"one \\\n    two\""), "one two");
+        assert_eq!(value("\"one \\\r\n\ttwo\""), "one two");
+        // All the whitespace is skipped, including blank lines.
+        assert_eq!(value("\"a\\\n\n  b\""), "ab");
+        // Line breaks without a backslash stay.
+        assert_eq!(value("\"a\\\n  b\n  c\""), "ab\n  c");
+    }
+
+    #[test]
+    fn unterminated_strings_reach_the_end_of_the_file() {
+        // The error points at the opening quote.
+        let unterminated = vec![(5, "unterminated string literal".to_owned())];
+        assert_eq!(errors("s = \"a\nb"), unterminated);
+        assert_eq!(errors(r#"s = "a\"#), unterminated);
+    }
+
+    #[test]
+    fn quotes_in_comments_are_ignored() {
+        let expected_output = vec![
+            token(TokenType::Name, "x", 2, 1),
+            token(TokenType::EOF, "", 2, 2),
+        ];
+        assert_eq!(lex("// \"\nx"), expected_output);
     }
 
     #[test]
