@@ -29,12 +29,8 @@ use crate::{
 
 pub struct Lexer<'a> {
     file: &'a SourceFile,
-    /// The current line.
-    line_text: &'a str,
-    /// The offset where the current line starts.
-    line_start: usize,
-    /// The graphemes of the current line, each with its byte offset in the
-    /// line.
+    /// The graphemes of the file, each with its byte offset in the file's
+    /// text.
     graphemes: Vec<(usize, &'a str)>,
     /// Index into `graphemes` of the next grapheme to read.
     pos: usize,
@@ -51,6 +47,11 @@ fn is_operator_char(c: char) -> bool {
     c.is_symbol() || c.is_punctuation()
 }
 
+/// True if `grapheme` ends a line. A `\r\n` pair is a single grapheme.
+fn is_line_break(grapheme: &str) -> bool {
+    grapheme == "\n" || grapheme == "\r\n"
+}
+
 /// The first `char` of a grapheme, which decides what kind of token it starts.
 fn first_char(grapheme: &str) -> char {
     grapheme.chars().next().unwrap_or('\0')
@@ -63,17 +64,14 @@ impl<'a> Lexer<'a> {
     pub fn new(file: &'a SourceFile, arena: &'a Bump) -> Self {
         Lexer {
             file,
-            line_text: "",
-            line_start: file.start(),
-            graphemes: Vec::new(),
+            graphemes: file.text().grapheme_indices(true).collect(),
             pos: 0,
             tokens: BumpVec::new_in(arena),
             errors: Vec::new(),
         }
     }
 
-    // Cursor helpers. They only look at the current line, and return `None`
-    // at its end.
+    // Cursor helpers. They return `None` at the end of the file.
 
     /// The next grapheme, without consuming it.
     fn peek(&self) -> Option<&'a str> {
@@ -99,14 +97,17 @@ impl<'a> Lexer<'a> {
         self.peek().is_some_and(|g| pred(first_char(g)))
     }
 
-    /// The offset of the grapheme at index `index` of the current line, or of
-    /// the line's end if there's no such grapheme.
+    /// True if the next grapheme is a line break, or there is none.
+    fn at_line_end(&self) -> bool {
+        self.peek().is_none_or(is_line_break)
+    }
+
+    /// The offset of the grapheme at index `index`, or of the file's end if
+    /// there's no such grapheme.
     fn offset_of(&self, index: usize) -> usize {
-        self.line_start
-            + self
-                .graphemes
-                .get(index)
-                .map_or(self.line_text.len(), |&(offset, _)| offset)
+        self.graphemes
+            .get(index)
+            .map_or(self.file.end(), |&(offset, _)| self.file.start() + offset)
     }
 
     /// The offset of the next grapheme, which is also the end of the last one
@@ -179,60 +180,52 @@ impl<'a> Lexer<'a> {
     /// Returns every diagnostic found, such as an unterminated string or an
     /// unknown escape, if there were any.
     pub fn tokenize(mut self) -> Result<&'a [Token], Vec<Diagnostic>> {
-        let file = self.file;
-        for line_text in file.text().split('\n') {
-            self.line_text = line_text;
-            self.graphemes = line_text.grapheme_indices(true).collect();
-            self.pos = 0;
-
-            loop {
-                let start = self.here();
-                let Some(grapheme) = self.next() else {
-                    break;
-                };
-                match grapheme {
-                    "{" => self.push(TokenType::Lbrace, sym::LBRACE, start),
-                    "}" => self.push(TokenType::Rbrace, sym::RBRACE, start),
-                    "(" => self.push(TokenType::Lparen, sym::LPAREN, start),
-                    ")" => self.push(TokenType::Rparen, sym::RPAREN, start),
-                    "'" => self.character(start),
-                    "\"" => self.string(start),
-                    _ => {
-                        let c = first_char(grapheme);
-                        if c.is_ascii_digit() {
-                            self.number(grapheme, start);
-                        } else if c.is_whitespace() {
-                        } else if is_name_char(c) {
-                            self.name_or_keyword(grapheme, start);
-                        } else if is_operator_char(c) {
-                            self.operator(grapheme, start);
-                        } else {
-                            // Show the code points, since the character may
-                            // be invisible.
-                            let code_points: Vec<String> = grapheme
-                                .chars()
-                                .map(|c| format!("U+{:04X}", u32::from(c)))
-                                .collect();
-                            self.emit(
-                                Diagnostic::error(format!(
-                                    "unexpected character `{grapheme}` ({})",
-                                    code_points.join(" ")
-                                ))
-                                .primary(self.last(), "not valid here"),
-                            );
-                        }
+        loop {
+            let start = self.here();
+            let Some(grapheme) = self.next() else {
+                break;
+            };
+            match grapheme {
+                "{" => self.push(TokenType::Lbrace, sym::LBRACE, start),
+                "}" => self.push(TokenType::Rbrace, sym::RBRACE, start),
+                "(" => self.push(TokenType::Lparen, sym::LPAREN, start),
+                ")" => self.push(TokenType::Rparen, sym::RPAREN, start),
+                "'" => self.character(start),
+                "\"" => self.string(start),
+                _ => {
+                    // Line breaks are whitespace: `\n` and the `\r` of `\r\n`.
+                    let c = first_char(grapheme);
+                    if c.is_ascii_digit() {
+                        self.number(grapheme, start);
+                    } else if c.is_whitespace() {
+                    } else if is_name_char(c) {
+                        self.name_or_keyword(grapheme, start);
+                    } else if is_operator_char(c) {
+                        self.operator(grapheme, start);
+                    } else {
+                        // Show the code points, since the character may be
+                        // invisible.
+                        let code_points: Vec<String> = grapheme
+                            .chars()
+                            .map(|c| format!("U+{:04X}", u32::from(c)))
+                            .collect();
+                        self.emit(
+                            Diagnostic::error(format!(
+                                "unexpected character `{grapheme}` ({})",
+                                code_points.join(" ")
+                            ))
+                            .primary(self.last(), "not valid here"),
+                        );
                     }
                 }
             }
-
-            self.line_start += line_text.len() + 1; // past the `\n`
         }
 
         if self.errors.is_empty() {
             self.tokens.push(Token::new(
                 TokenType::EOF,
                 sym::EMPTY,
-                Span::empty_at(file.end()),
+                Span::empty_at(self.file.end()),
             ));
             Ok(self.tokens.into_bump_slice())
         } else {
@@ -360,7 +353,9 @@ impl<'a> Lexer<'a> {
     fn operator(&mut self, operator: &str, start: usize) {
         if operator == "/" && self.peek() == Some("/") {
             // A comment runs to the end of the line.
-            self.pos = self.graphemes.len();
+            while !self.at_line_end() {
+                self.next();
+            }
             return;
         }
 
@@ -382,10 +377,11 @@ impl<'a> Lexer<'a> {
     fn escape(&mut self) -> Option<char> {
         let backslash = self.next_span();
         self.next(); // consume the backslash
-        let Some(escape) = self.next() else {
+        let Some(escape) = self.peek().filter(|&g| !is_line_break(g)) else {
             self.error(backslash, "expected a character after `\\`");
             return None;
         };
+        self.next();
         let c = match escape {
             "a" => '\x07',
             "b" => '\x08',
@@ -456,19 +452,19 @@ impl<'a> Lexer<'a> {
 
     /// A character literal; the opening `'` at `start` is already consumed.
     fn character(&mut self, start: usize) {
-        if self.peek().is_none() {
+        if self.at_line_end() {
             self.unterminated(start, "'", "character");
             return;
         }
         let mut char_value = String::with_capacity(1);
         let mut char_len = 0;
-        while let Some(grapheme) = self.peek() {
+        while let Some(grapheme) = self.peek().filter(|&g| !is_line_break(g)) {
             if grapheme == "\\" {
                 match self.escape() {
                     Some(c) => char_value.push(c),
                     // Already reported; at the end of the line there is no
                     // closing ' to find.
-                    None if self.peek().is_none() => return,
+                    None if self.at_line_end() => return,
                     // Already reported; keep going to the closing '.
                     None => {}
                 }
@@ -506,11 +502,11 @@ impl<'a> Lexer<'a> {
     /// A string literal; the opening `"` at `start` is already consumed.
     fn string(&mut self, start: usize) {
         let mut string_value = String::with_capacity(16);
-        while let Some(grapheme) = self.peek() {
+        while let Some(grapheme) = self.peek().filter(|&g| !is_line_break(g)) {
             if grapheme == "\\" {
                 match self.escape() {
                     Some(c) => string_value.push(c),
-                    None if self.peek().is_none() => return,
+                    None if self.at_line_end() => return,
                     None => {}
                 }
             } else if grapheme == "\"" {
@@ -523,6 +519,7 @@ impl<'a> Lexer<'a> {
 
         if self.peek() != Some("\"") {
             self.unterminated(start, "\"", "string");
+            return;
         }
 
         self.next(); // consume the closing "
@@ -677,6 +674,34 @@ const z = 1e10
         assert_eq!(
             errors("c = '"),
             vec![(6, "unterminated character literal".to_owned())]
+        );
+    }
+
+    #[test]
+    fn crlf_line_breaks_are_whitespace() {
+        let expected_output = vec![
+            token(TokenType::Name, "x", 1, 1),
+            token(TokenType::String, "a", 2, 1),
+            token(TokenType::EOF, "", 3, 1),
+        ];
+        assert_eq!(lex("x // comment\r\n\"a\"\r\n"), expected_output);
+    }
+
+    #[test]
+    fn literals_stop_at_a_line_break() {
+        // The quote on the next line doesn't close the literal; it opens
+        // another.
+        let unterminated = |kind| {
+            vec![
+                (7, format!("unterminated {kind} literal")),
+                (2, format!("unterminated {kind} literal")),
+            ]
+        };
+        assert_eq!(errors("s = \"a\n\""), unterminated("string"));
+        assert_eq!(errors("c = 'a\n'"), unterminated("character"));
+        assert_eq!(
+            errors("c = '\\\nx"),
+            vec![(6, r"expected a character after `\`".to_owned())]
         );
     }
 
