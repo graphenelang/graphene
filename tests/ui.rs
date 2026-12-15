@@ -41,7 +41,10 @@ fn check(map: &SourceMap, id: FileId) -> Vec<Diagnostic> {
     let arena = Bump::new();
     match Lexer::new(file, &arena).tokenize() {
         Err(errors) => errors,
-        Ok(tokens) => Parser::new(file, tokens).parse().err().unwrap_or_default(),
+        Ok(tokens) => Parser::new(file, tokens, &arena)
+            .parse()
+            .err()
+            .unwrap_or_default(),
     }
 }
 

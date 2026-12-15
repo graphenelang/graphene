@@ -135,12 +135,15 @@ fn build(map: &SourceMap, id: FileId, implicit_function: Option<&str>, emitter: 
             Span::empty_at(file.start()),
         )
     });
+    // Holds the tokens and syntax tree, freed when this returns. A REPL entry
+    // gets a fresh arena too, since nothing it builds is used by a later one
+    // yet.
     let arena = Bump::new();
     let errors = match graphene::lexer::Lexer::new(file, &arena).tokenize() {
         Err(errors) => errors,
         Ok(tokens) => {
             println!("tokens: {tokens:?}");
-            let parser = graphene::parser::Parser::new(file, tokens);
+            let parser = graphene::parser::Parser::new(file, tokens, &arena);
             let result = match &function_name {
                 Some(name) => parser.parse_body(name),
                 None => parser.parse(),

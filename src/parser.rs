@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use bumpalo::Bump;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -94,20 +95,41 @@ pub struct Parser<'a> {
     tokens: &'a [Token],
     /// The file the tokens came from, for the spacing around operators.
     file: &'a SourceFile,
+    /// Where the syntax tree is allocated.
+    arena: &'a Bump,
     current: usize,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> Parser<'a> {
-    /// A parser over `tokens`, which were lexed from `file`.
+    /// A parser over `tokens`, which were lexed from `file`. The syntax tree
+    /// is allocated in `arena`.
     #[must_use]
-    pub fn new(file: &'a SourceFile, tokens: &'a [Token]) -> Self {
+    pub fn new(file: &'a SourceFile, tokens: &'a [Token], arena: &'a Bump) -> Self {
         Parser {
             tokens,
             file,
+            arena,
             current: 0,
             errors: Vec::new(),
         }
+    }
+
+    // ---- allocation ----
+
+    /// Moves `node` into the arena.
+    fn alloc<T>(&self, node: T) -> &'a T {
+        // The arena never runs `Drop`, so anything that needs it would leak.
+        const { assert!(!std::mem::needs_drop::<T>()) };
+        self.arena.alloc(node)
+    }
+
+    /// Moves `items` into the arena as a slice. They're collected in a `Vec`
+    /// first because parsing an item allocates too; a list grown in the arena
+    /// would leave a dead copy behind each time it was reallocated.
+    fn slice<T>(&self, items: Vec<T>) -> &'a [T] {
+        const { assert!(!std::mem::needs_drop::<T>()) };
+        self.arena.alloc_slice_fill_iter(items)
     }
 
     // ---- token cursor ----
@@ -359,7 +381,7 @@ impl<'a> Parser<'a> {
         separator: Symbol,
         trailing: Trailing,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
-    ) -> Result<Vec<T>, ()> {
+    ) -> Result<&'a [T], ()> {
         let opener = self.current_token();
         self.next(); // consume the opening symbol
 
@@ -395,7 +417,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.next(); // consume the closing symbol
-        Ok(items)
+        Ok(self.slice(items))
     }
 
     /// Records that a list item was followed by neither its separator nor the
@@ -426,13 +448,13 @@ impl<'a> Parser<'a> {
         &mut self,
         separator: Symbol,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
-    ) -> Result<Vec<T>, ()> {
+    ) -> Result<&'a [T], ()> {
         let mut items = vec![item(self)?];
         while self.check_symbol(separator) {
             self.next(); // consume the separator
             items.push(item(self)?);
         }
-        Ok(items)
+        Ok(self.slice(items))
     }
 
     // ---- grammar ----
@@ -466,7 +488,7 @@ impl<'a> Parser<'a> {
     /// Returns every diagnostic found. After an error, parsing resumes at the
     /// next declaration, as in [`Parser::parse`].
     pub fn parse_body(mut self, name: &'a Token) -> Result<Program<'a>, Vec<Diagnostic>> {
-        let mut program = Program::new();
+        let mut pragmas = Vec::new();
         let mut body = Vec::new();
         while let Some(token) = self.peek() {
             let start = self.current;
@@ -476,7 +498,7 @@ impl<'a> Parser<'a> {
                     Err(())
                 }
                 TokenType::At if self.is_joined(sym::AT, sym::AT) => {
-                    self.pragma().map(|pragma| program.pragmas.push(pragma))
+                    self.pragma().map(|pragma| pragmas.push(pragma))
                 }
                 _ => self.expression().map(|statement| body.push(statement)),
             };
@@ -486,21 +508,25 @@ impl<'a> Parser<'a> {
         }
 
         let span = Span::new(self.file.start(), self.file.end());
-        program.declarations.push(Declaration {
+        let function = Declaration {
             kind: DeclarationKind::Function {
-                decorators: Vec::new(),
+                decorators: &[],
                 name: FunctionName::Name(name),
-                generics: Vec::new(),
-                parameters: Vec::new(),
+                generics: &[],
+                parameters: &[],
                 return_type: Type {
-                    kind: TypeKind::Tuple(Vec::new()),
+                    kind: TypeKind::Tuple(&[]),
                     span: Span::empty_at(span.start),
                 },
-                requirements: Vec::new(),
-                body,
+                requirements: &[],
+                body: self.slice(body),
             },
             span,
-        });
+        };
+        let program = Program {
+            pragmas: self.slice(pragmas),
+            declarations: std::slice::from_ref(self.alloc(function)),
+        };
         self.finish(program)
     }
 
@@ -523,7 +549,8 @@ impl<'a> Parser<'a> {
     }
 
     fn program(&mut self) -> Program<'a> {
-        let mut program = Program::new();
+        let mut pragmas = Vec::new();
+        let mut declarations = Vec::new();
         while let Some(token) = self.peek() {
             let start = self.current;
             let result = match token.token_type {
@@ -536,18 +563,21 @@ impl<'a> Parser<'a> {
                     Err(())
                 }
                 TokenType::At if self.is_joined(sym::AT, sym::AT) => {
-                    self.pragma().map(|pragma| program.pragmas.push(pragma))
+                    self.pragma().map(|pragma| pragmas.push(pragma))
                 }
                 _ => self
                     .declaration()
-                    .map(|declaration| program.declarations.push(declaration)),
+                    .map(|declaration| declarations.push(declaration)),
             };
             if result.is_err() {
                 self.synchronize(start);
             }
         }
 
-        program
+        Program {
+            pragmas: self.slice(pragmas),
+            declarations: self.slice(declarations),
+        }
     }
 
     /// `@@name(arguments)`. The caller must have checked for the `@@`.
@@ -570,23 +600,24 @@ impl<'a> Parser<'a> {
     }
 
     /// Any decorators at the current token.
-    fn decorators(&mut self) -> Result<Vec<Decorator<'a>>, ()> {
+    fn decorators(&mut self) -> Result<&'a [Decorator<'a>], ()> {
         let mut decorators = Vec::new();
         while self.check(TokenType::At) {
             decorators.push(self.decorator()?);
         }
-        Ok(decorators)
+        Ok(self.slice(decorators))
     }
 
     /// An optional parenthesised argument list for a pragma or decorator,
-    /// returned as raw tokens. Nested parentheses are kept.
-    fn raw_arguments(&mut self) -> Result<Vec<&'a Token>, ()> {
-        let mut arguments = Vec::new();
+    /// returned as the raw tokens between the parentheses. Nested parentheses
+    /// are kept.
+    fn raw_arguments(&mut self) -> Result<&'a [Token], ()> {
         if !self.check(TokenType::Lparen) {
-            return Ok(arguments);
+            return Ok(&[]);
         }
         let opener = self.current_token();
         self.next(); // consume the opening parenthesis
+        let start = self.current;
 
         let mut open_parens = 0;
         loop {
@@ -600,9 +631,9 @@ impl<'a> Parser<'a> {
                 TokenType::Rparen => open_parens -= 1,
                 _ => {}
             }
-            arguments.push(token);
             self.next();
         }
+        let arguments = &self.tokens[start..self.current];
         self.next(); // consume the closing parenthesis
 
         Ok(arguments)
@@ -702,13 +733,13 @@ impl<'a> Parser<'a> {
         let generics = if self.check_op(sym::LT) {
             self.list(sym::GT, sym::COMMA, Trailing::Allowed, Self::generic_item)?
         } else {
-            Vec::new()
+            &[]
         };
 
         let requirements = if self.check(TokenType::Where) {
             self.where_clause()?
         } else {
-            Vec::new()
+            &[]
         };
 
         self.check_or_error(TokenType::Lbrace, "expected `{`")?;
@@ -735,7 +766,8 @@ impl<'a> Parser<'a> {
                     p.next();
                     Some(FieldDefault::OnInit)
                 } else {
-                    Some(FieldDefault::Value(Box::new(p.expression()?)))
+                    let value = p.expression()?;
+                    Some(FieldDefault::Value(p.alloc(value)))
                 }
             } else {
                 None
@@ -757,7 +789,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn where_clause(&mut self) -> Result<Vec<Requirement<'a>>, ()> {
+    fn where_clause(&mut self) -> Result<&'a [Requirement<'a>], ()> {
         self.next();
 
         self.separated(sym::COMMA, Self::requirement)
@@ -884,7 +916,7 @@ impl<'a> Parser<'a> {
             self.type_declaration()
         } else {
             Ok(Type {
-                kind: TypeKind::Tuple(Vec::new()),
+                kind: TypeKind::Tuple(&[]),
                 span: self.gap_here(),
             })
         }
@@ -898,7 +930,7 @@ impl<'a> Parser<'a> {
             self.next();
             self.separated(sym::PLUS, Self::constraint)?
         } else {
-            Vec::new()
+            &[]
         };
 
         Ok(Generic {
@@ -920,7 +952,7 @@ impl<'a> Parser<'a> {
                 Self::type_declaration,
             )?
         } else {
-            Vec::new()
+            &[]
         };
 
         Ok(Constraint {
@@ -947,7 +979,7 @@ impl<'a> Parser<'a> {
         &mut self,
         opener: &'a Token,
         mut item: impl FnMut(&mut Self) -> Result<T, ()>,
-    ) -> Result<Vec<T>, ()> {
+    ) -> Result<&'a [T], ()> {
         let mut items = Vec::new();
         while !self.check(TokenType::Rbrace) {
             if self.peek().is_none() {
@@ -957,24 +989,25 @@ impl<'a> Parser<'a> {
             items.push(item(self)?);
         }
         self.next(); // consume the closing brace
-        Ok(items)
+        Ok(self.slice(items))
     }
 
     fn component_initializer(&mut self) -> Result<ComponentInitializer<'a>, ()> {
         let start = self.current;
         let component = self.type_declaration()?;
 
-        let mut fields = Vec::new();
-        if self.check(TokenType::Lparen) {
-            fields = self.list(sym::RPAREN, sym::COMMA, Trailing::Allowed, |p| {
+        let fields = if self.check(TokenType::Lparen) {
+            self.list(sym::RPAREN, sym::COMMA, Trailing::Allowed, |p| {
                 let mut field_name = None;
                 if p.check(TokenType::Name) {
                     field_name = p.next(); // consume the field name
                     p.consume(TokenType::Colon, "expected `:`")?;
                 }
                 Ok((field_name, p.expression()?))
-            })?;
-        }
+            })?
+        } else {
+            &[]
+        };
 
         Ok(ComponentInitializer {
             component,
@@ -1007,7 +1040,7 @@ impl<'a> Parser<'a> {
                 if !self.check_op(sym::SEMICOLON) {
                     if self.check_op(sym::RBRACKET) {
                         self.next();
-                        return Ok(TypeKind::Slice(Box::new(type_decl)));
+                        return Ok(TypeKind::Slice(self.alloc(type_decl)));
                     }
                     if self.peek().is_none() {
                         self.unclosed(current_token, sym::RBRACKET);
@@ -1035,7 +1068,7 @@ impl<'a> Parser<'a> {
                 self.next();
 
                 self.close(current_token, sym::RBRACKET)?;
-                Ok(TypeKind::Array(Box::new(type_decl), array_length))
+                Ok(TypeKind::Array(self.alloc(type_decl), array_length))
             }
             TokenType::Name => {
                 self.next();
@@ -1047,17 +1080,19 @@ impl<'a> Parser<'a> {
                         Self::type_declaration,
                     )?
                 } else {
-                    Vec::new()
+                    &[]
                 };
                 Ok(TypeKind::Entity(current_token, generics))
             }
             TokenType::Operator if current_token.value == sym::STAR => {
                 self.next(); // consume the *
-                Ok(TypeKind::Pointer(Box::new(self.type_declaration()?)))
+                let pointee = self.type_declaration()?;
+                Ok(TypeKind::Pointer(self.alloc(pointee)))
             }
             TokenType::Operator if current_token.value == sym::QUESTION => {
                 self.next(); // consume the ?
-                Ok(TypeKind::Option(Box::new(self.type_declaration()?)))
+                let inner = self.type_declaration()?;
+                Ok(TypeKind::Option(self.alloc(inner)))
             }
             TokenType::Lbrace => {
                 self.next(); // consume the {
@@ -1066,7 +1101,7 @@ impl<'a> Parser<'a> {
                     self.next(); // consume the :
                 } else if self.check(TokenType::Rbrace) {
                     self.next();
-                    return Ok(TypeKind::Set(Box::new(key)));
+                    return Ok(TypeKind::Set(self.alloc(key)));
                 } else if self.peek().is_none() {
                     self.unclosed(current_token, sym::RBRACE);
                     return Err(());
@@ -1081,7 +1116,7 @@ impl<'a> Parser<'a> {
 
                 let value = self.type_declaration()?;
                 self.close(current_token, sym::RBRACE)?;
-                Ok(TypeKind::Map(Box::new(key), Box::new(value)))
+                Ok(TypeKind::Map(self.alloc(key), self.alloc(value)))
             }
             _ => {
                 self.expected("expected type");
@@ -1090,7 +1125,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn function(&mut self, decorators: Vec<Decorator<'a>>) -> Result<DeclarationKind<'a>, ()> {
+    fn function(&mut self, decorators: &'a [Decorator<'a>]) -> Result<DeclarationKind<'a>, ()> {
         let name = self.function_name()?;
 
         self.check_or_error(TokenType::Lparen, "expected `(`")?;
@@ -1108,8 +1143,8 @@ impl<'a> Parser<'a> {
         Ok(DeclarationKind::Function {
             name,
             decorators,
-            generics: Vec::new(),
-            requirements: Vec::new(),
+            generics: &[],
+            requirements: &[],
             parameters,
             return_type,
             body,
@@ -1158,8 +1193,8 @@ impl<'a> Parser<'a> {
             let span = left.span.to(right.span);
             Ok(Expression {
                 kind: ExpressionKind::Assignment {
-                    lhs: Box::new(left),
-                    rhs: Box::new(right),
+                    lhs: self.alloc(left),
+                    rhs: self.alloc(right),
                 },
                 span,
             })
@@ -1226,7 +1261,7 @@ impl<'a> Parser<'a> {
             return Ok(operand);
         }
         Ok(Expression {
-            kind: ExpressionKind::Operators(items),
+            kind: ExpressionKind::Operators(self.slice(items)),
             span: self.span_from(start),
         })
     }
@@ -1283,9 +1318,9 @@ impl<'a> Parser<'a> {
             self.call()?
         };
         let kind = if operator.value == sym::AMPERSAND {
-            ExpressionKind::Reference(Box::new(operand))
+            ExpressionKind::Reference(self.alloc(operand))
         } else {
-            ExpressionKind::Dereference(Box::new(operand))
+            ExpressionKind::Dereference(self.alloc(operand))
         };
         Ok(Expression {
             kind,
@@ -1322,14 +1357,14 @@ impl<'a> Parser<'a> {
                 let arguments =
                     self.list(sym::RPAREN, sym::COMMA, Trailing::Allowed, Self::expression)?;
                 ExpressionKind::Call {
-                    callee: Box::new(expr),
+                    callee: self.alloc(expr),
                     arguments,
                 }
             } else if self.check(TokenType::Dot) {
                 self.next(); // consume the dot
                 let field = self.consume(TokenType::Name, "expected field name")?;
                 ExpressionKind::FieldAccess {
-                    base: Box::new(expr),
+                    base: self.alloc(expr),
                     field,
                 }
             } else {
@@ -1405,8 +1440,8 @@ mod tests {
         let tokens = Lexer::new(file, &arena)
             .tokenize()
             .expect("source should lex");
-        match Parser::new(file, tokens).parse() {
-            Ok(program) => match program.declarations.as_slice() {
+        match Parser::new(file, tokens, &arena).parse() {
+            Ok(program) => match program.declarations {
                 [
                     Declaration {
                         kind: DeclarationKind::Function { body, .. },
@@ -1526,12 +1561,12 @@ mod tests {
         let tokens = Lexer::new(file, &arena)
             .tokenize()
             .expect("source should lex");
-        let program = Parser::new(file, tokens)
+        let program = Parser::new(file, tokens, &arena)
             .parse()
             .expect("source should parse");
         let text = |span: Span| file.slice(span).expect("spans are in the file");
 
-        let [f, g] = program.declarations.as_slice() else {
+        let [f, g] = program.declarations else {
             panic!("expected two declarations");
         };
         assert_eq!(text(f.span), source.split("\nfn g").next().unwrap());
@@ -1584,7 +1619,7 @@ mod tests {
         let tokens = Lexer::new(file, &arena)
             .tokenize()
             .expect("source should lex");
-        match Parser::new(file, tokens).parse() {
+        match Parser::new(file, tokens, &arena).parse() {
             Ok(program) => Ok(program
                 .declarations
                 .iter()
@@ -1619,7 +1654,7 @@ mod tests {
         let tokens = Lexer::new(file, &arena)
             .tokenize()
             .expect("source should lex");
-        Parser::new(file, tokens)
+        Parser::new(file, tokens, &arena)
             .parse()
             .expect_err("source should not parse")
             .into_iter()
@@ -1726,7 +1761,7 @@ mod tests {
             let tokens = Lexer::new(file, &arena)
                 .tokenize()
                 .expect("source should lex");
-            let mut parser = Parser::new(file, tokens);
+            let mut parser = Parser::new(file, tokens, &arena);
             let result = parser.list(sym::GT, sym::PLUS, trailing, |p| {
                 p.consume(TokenType::Name, "expected name")
             });
@@ -1769,7 +1804,7 @@ mod tests {
             let tokens = Lexer::new(file, &arena)
                 .tokenize()
                 .expect("source should lex");
-            let mut parser = Parser::new(file, tokens);
+            let mut parser = Parser::new(file, tokens, &arena);
             let result =
                 parser.separated(sym::PLUS, |p| p.consume(TokenType::Name, "expected name"));
             match result {
@@ -1813,8 +1848,8 @@ mod tests {
         let tokens = Lexer::new(file, &arena)
             .tokenize()
             .expect("source should lex");
-        match Parser::new(file, tokens).parse() {
-            Ok(program) => match &program.declarations[..] {
+        match Parser::new(file, tokens, &arena).parse() {
+            Ok(program) => match program.declarations {
                 [
                     Declaration {
                         kind:
@@ -1850,7 +1885,7 @@ mod tests {
     fn render_type(type_: &Type) -> String {
         let list = |items: &[Type]| items.iter().map(render_type).collect::<Vec<_>>().join(", ");
         match &type_.kind {
-            TypeKind::Entity(name, arguments) if arguments.is_empty() => name.value.to_string(),
+            TypeKind::Entity(name, []) => name.value.to_string(),
             TypeKind::Entity(name, arguments) => format!("{}<{}>", name.value, list(arguments)),
             TypeKind::Array(element, length) => {
                 format!("[{}; {}]", render_type(element), length.value)
@@ -1944,8 +1979,8 @@ mod tests {
                 format!("{}<{}>", c.name.value, arguments.join(", "))
             }
         };
-        match Parser::new(file, tokens).parse() {
-            Ok(program) => match &program.declarations[..] {
+        match Parser::new(file, tokens, &arena).parse() {
+            Ok(program) => match program.declarations {
                 [
                     Declaration {
                         kind:
@@ -2042,10 +2077,10 @@ mod tests {
         let tokens = Lexer::new(file, &arena)
             .tokenize()
             .expect("source should lex");
-        let program = Parser::new(file, tokens)
+        let program = Parser::new(file, tokens, &arena)
             .parse_body(&name)
             .map_err(|errors| errors.into_iter().map(|e| e.message).collect::<Vec<_>>())?;
-        match program.declarations.as_slice() {
+        match program.declarations {
             [
                 Declaration {
                     kind:
