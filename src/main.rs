@@ -15,19 +15,18 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with graphene.  If not, see <https://www.gnu.org/licenses/>.
 
+use std::borrow::Cow;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bumpalo::Bump;
 use clap::{Parser, ValueEnum};
-use rustyline::completion::Completer;
-use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::hint::Hinter;
-use rustyline::history::DefaultHistory;
-use rustyline::validate::{ValidationContext, ValidationResult, Validator};
-use rustyline::{Editor, Helper};
+use nu_ansi_term::Style;
+use reedline::{
+    Color, FileBackedHistory, HISTORY_SIZE, Highlighter, History, Prompt, PromptEditMode,
+    PromptHistorySearch, Reedline, Signal, StyledText, ValidationResult, Validator,
+};
 use unicode_normalization::UnicodeNormalization;
 
 use graphene::diagnostic::Diagnostic;
@@ -188,57 +187,147 @@ fn build_file(path: &Path, emitter: &Emitter) -> ExitCode {
     }
 }
 
-/// Line-editor support for the REPL. Pressing Enter while a `(` or `{` is
-/// still open starts a new line of the same entry instead of submitting it.
-struct EntryHelper;
+/// Decides when the REPL submits an entry. Pressing Enter while a `(`, `{`,
+/// or string literal is still open starts a new line of the same entry
+/// instead.
+struct EntryValidator;
 
-impl Completer for EntryHelper {
-    type Candidate = String;
-}
-
-impl Hinter for EntryHelper {
-    type Hint = String;
-}
-
-impl Highlighter for EntryHelper {}
-
-impl Validator for EntryHelper {
-    fn validate(&self, context: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
-        Ok(if needs_more_input(context.input()) {
+impl Validator for EntryValidator {
+    fn validate(&self, line: &str) -> ValidationResult {
+        if needs_more_input(line) {
             ValidationResult::Incomplete
         } else {
-            ValidationResult::Valid(None)
-        })
+            ValidationResult::Complete
+        }
     }
 }
 
-impl Helper for EntryHelper {}
+/// Draws entries as typed, in the terminal's default color. Reedline's own
+/// default highlighter paints all text white, which is hard to read on a
+/// light background.
+struct PlainHighlighter;
+
+impl Highlighter for PlainHighlighter {
+    fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
+        let mut text = StyledText::new();
+        text.push((Style::default(), line.to_owned()));
+        text
+    }
+}
+
+/// The REPL's prompt: `>> ` before an entry's first line and `.. ` before
+/// each line after it, in the terminal's default color.
+struct EntryPrompt;
+
+impl Prompt for EntryPrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    // The same in every edit mode, so vi mode shows no mode marker.
+    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
+        Cow::Borrowed(">> ")
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        Cow::Borrowed(".. ")
+    }
+
+    fn render_prompt_history_search_indicator(
+        &self,
+        history_search: PromptHistorySearch,
+    ) -> Cow<'_, str> {
+        Cow::Owned(format!("(search: {}) ", history_search.term))
+    }
+
+    fn get_prompt_color(&self) -> Color {
+        Color::Default
+    }
+
+    fn get_prompt_multiline_color(&self) -> Color {
+        Color::Default
+    }
+
+    fn get_indicator_color(&self) -> Color {
+        Color::Default
+    }
+
+    fn get_prompt_right_color(&self) -> Color {
+        Color::Default
+    }
+}
+
+/// Where the REPL keeps its history: `$XDG_STATE_HOME/graphene/history`, or
+/// `~/.local/state/graphene/history` when that isn't set. `None` if neither
+/// directory is known.
+fn history_path() -> Option<PathBuf> {
+    // The XDG spec says to ignore a relative path.
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let state_home = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))?;
+    Some(state_home.join("graphene/history"))
+}
+
+/// The REPL's history, kept in the file from [`history_path`]. If that file
+/// can't be used, warns and keeps history for this session only.
+fn open_history(emitter: &Emitter) -> Box<dyn History> {
+    let file_history = history_path()
+        .ok_or_else(|| "neither `XDG_STATE_HOME` nor `HOME` is set".to_owned())
+        .and_then(|path| {
+            FileBackedHistory::with_file(HISTORY_SIZE, path.clone())
+                .map_err(|err| format!("couldn't open `{}`: {err}", path.display()))
+        });
+    match file_history {
+        Ok(history) => Box::new(history),
+        Err(reason) => {
+            let message = format!("history won't be saved: {reason}");
+            report(&emitter.render(&Diagnostic::warning(message), &SourceMap::new()));
+            Box::new(FileBackedHistory::default())
+        }
+    }
+}
 
 /// Reads entries and compiles each. An entry may span several lines, and is
 /// parsed as the body of an implicit function. Every entry becomes a file of
 /// its own in one source map, named `<repl:N>`, and its function gets the
 /// same name, which no identifier can spell.
 ///
+/// History is written to its file after each entry, so it survives a crash,
+/// and a session started later sees it.
+///
 /// Ctrl-C discards the entry being typed, and Ctrl-D ends the session.
 fn repl(emitter: &Emitter) -> ExitCode {
-    let mut editor = match Editor::<EntryHelper, DefaultHistory>::new() {
-        Ok(editor) => editor,
-        Err(err) => {
-            let message = format!("couldn't start the line editor: {err}");
-            report(&emitter.render(&Diagnostic::error(message), &SourceMap::new()));
-            return ExitCode::FAILURE;
-        }
-    };
-    editor.set_helper(Some(EntryHelper));
+    // Nothing is colored yet, but highlighting will be, and should follow
+    // `--color` as diagnostics do.
+    let colors = anstream::AutoStream::choice(&std::io::stdout()) != anstream::ColorChoice::Never;
+    let mut editor = Reedline::create()
+        .with_history(open_history(emitter))
+        .with_validator(Box::new(EntryValidator))
+        .with_highlighter(Box::new(PlainHighlighter))
+        .with_ansi_colors(colors);
 
     let mut map = SourceMap::new();
     let mut entry = 1;
     loop {
-        match editor.readline(">> ") {
-            Ok(text) if text.trim().is_empty() => {}
-            Ok(text) => {
-                if let Err(err) = editor.add_history_entry(text.as_str()) {
-                    let message = format!("couldn't add the entry to history: {err}");
+        match editor.read_line(&EntryPrompt) {
+            Ok(Signal::Success(text)) if text.trim().is_empty() => {}
+            Ok(Signal::Success(text)) => {
+                // Reedline adds the entry to history itself, but only keeps
+                // the error; writing the file is up to us.
+                let history_error = editor
+                    .take_history_save_error()
+                    .map(|err| err.to_string())
+                    .or_else(|| editor.sync_history().err().map(|err| err.to_string()));
+                if let Some(err) = history_error {
+                    let message = format!("couldn't save the entry to history: {err}");
                     report(&emitter.render(&Diagnostic::warning(message), &map));
                 }
                 let name = format!("<repl:{entry}>");
@@ -246,8 +335,9 @@ fn repl(emitter: &Emitter) -> ExitCode {
                 build(&map, id, Some(&name), emitter);
                 entry += 1;
             }
-            Err(ReadlineError::Interrupted) => {}
-            Err(ReadlineError::Eof) => break,
+            Ok(Signal::CtrlD) => break,
+            // Ctrl-C, and the signals this REPL never asks for.
+            Ok(_) => {}
             Err(err) => {
                 let message = format!("couldn't read a line: {err}");
                 report(&emitter.render(&Diagnostic::error(message), &map));

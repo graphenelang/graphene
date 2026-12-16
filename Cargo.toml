@@ -9,8 +9,9 @@ anstream = "0.6"
 anstyle = "1"
 bumpalo = { version = "3", features = ["collections"] }
 clap = { version = "4.5.35", features = ["derive"] }
+nu-ansi-term = "0.50"
+reedline = "0.53"
 rustc-hash = "2"
-rustyline = "15.0.0"
 unicode-normalization = "0.1.24"
 unicode-segmentation = "1.12.0"
 unicode-width = "0.2.0"
