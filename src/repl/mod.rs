@@ -17,6 +17,8 @@
 
 //! Support for the interactive session.
 
+pub mod symbols;
+
 use bumpalo::Bump;
 
 use crate::lexer::{Lexer, is_unterminated_string};
