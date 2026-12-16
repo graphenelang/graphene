@@ -24,14 +24,17 @@ use bumpalo::Bump;
 use clap::{Parser, ValueEnum};
 use nu_ansi_term::Style;
 use reedline::{
-    Color, FileBackedHistory, HISTORY_SIZE, Highlighter, History, Prompt, PromptEditMode,
-    PromptHistorySearch, Reedline, Signal, StyledText, ValidationResult, Validator,
+    Color, ColumnarMenu, Emacs, FileBackedHistory, HISTORY_SIZE, Highlighter, History, KeyCode,
+    KeyModifiers, Keybindings, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch, Reedline,
+    ReedlineEvent, ReedlineMenu, Signal, StyledText, ValidationResult, Validator,
+    default_emacs_keybindings,
 };
 use unicode_normalization::UnicodeNormalization;
 
 use graphene::diagnostic::Diagnostic;
 use graphene::diagnostic::codes::Code;
 use graphene::diagnostic::render::{Charset, Emitter};
+use graphene::repl::completion::SymbolCompleter;
 use graphene::repl::needs_more_input;
 use graphene::source::{FileId, SourceMap, Span};
 use graphene::symbol::Symbol;
@@ -295,6 +298,29 @@ fn open_history(emitter: &Emitter) -> Box<dyn History> {
     }
 }
 
+/// The name of the REPL's completion menu, which key bindings refer to it by.
+const COMPLETION_MENU: &str = "completion_menu";
+
+/// Emacs-style key bindings, with Tab opening the completion menu or moving
+/// to its next item, and Shift-Tab moving to its previous item.
+fn key_bindings() -> Keybindings {
+    let mut bindings = default_emacs_keybindings();
+    bindings.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Tab,
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu(COMPLETION_MENU.to_owned()),
+            ReedlineEvent::MenuNext,
+        ]),
+    );
+    bindings.add_binding(
+        KeyModifiers::SHIFT,
+        KeyCode::BackTab,
+        ReedlineEvent::MenuPrevious,
+    );
+    bindings
+}
+
 /// Reads entries and compiles each. An entry may span several lines, and is
 /// parsed as the body of an implicit function. Every entry becomes a file of
 /// its own in one source map, named `<repl:N>`, and its function gets the
@@ -303,15 +329,28 @@ fn open_history(emitter: &Emitter) -> Box<dyn History> {
 /// History is written to its file after each entry, so it survives a crash,
 /// and a session started later sees it.
 ///
+/// Tab completes a backslash name or `\u{…}` before the cursor, opening a
+/// menu when there's more than one match, and types a tab otherwise.
 /// Ctrl-C discards the entry being typed, and Ctrl-D ends the session.
 fn repl(emitter: &Emitter) -> ExitCode {
     // Nothing is colored yet, but highlighting will be, and should follow
     // `--color` as diagnostics do.
     let colors = anstream::AutoStream::choice(&std::io::stdout()) != anstream::ColorChoice::Never;
+    // The marker stands in for the prompt while the menu is open.
+    let completion_menu = ColumnarMenu::default()
+        .with_name(COMPLETION_MENU)
+        .with_marker(">> ");
+    // Quick completions accept a lone suggestion without showing the menu.
+    // Partial completions stay off: they'd extend the common start of the
+    // suggested characters, not of their names.
     let mut editor = Reedline::create()
         .with_history(open_history(emitter))
         .with_validator(Box::new(EntryValidator))
         .with_highlighter(Box::new(PlainHighlighter))
+        .with_completer(Box::new(SymbolCompleter))
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(completion_menu)))
+        .with_quick_completions(true)
+        .with_edit_mode(Box::new(Emacs::new(key_bindings())))
         .with_ansi_colors(colors);
 
     let mut map = SourceMap::new();

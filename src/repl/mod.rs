@@ -18,6 +18,7 @@
 //! Support for the interactive session.
 
 pub mod code_point;
+pub mod completion;
 pub mod symbols;
 
 use bumpalo::Bump;

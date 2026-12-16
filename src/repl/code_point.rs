@@ -24,8 +24,8 @@
 /// (it's past `10FFFF` or a surrogate).
 ///
 /// Control characters are allowed, as the compiler allows them. The line
-/// editor draws a tab as spaces to the next stop, a newline as a line break,
-/// and any other control character in caret notation, such as `^G`.
+/// editor draws a tab and a newline as themselves, and any other control
+/// character in caret notation, such as `^G`.
 ///
 /// This is only for the REPL's completion. Escapes in literals are `\u`
 /// with exactly 4 or 6 digits and no braces, so the brace keeps this from
